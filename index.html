@@ -156,13 +156,20 @@ function taperDia(x,L,dL,dS){ return dL - (dL-dS)*(x/L); }
 // point (planners, profile, layout, 3D view) sets this from state/results before geometry
 // runs, so plans and views always use the same curve. Clamped away from the ends.
 let BOW_PEAK_FRAC = 0.5;
+// Tilt of the cut line: inches it drops (negative) or rises (positive) from the large end to the
+// small end, against a straight cut parallel to the log's axis. Every fit test uses only (cut
+// position - pith position), so tilting the cut is simulated exactly by shearing the pith — no
+// other geometry needs to know. Softwood sets it while planning and drawing, and always resets
+// it to 0 afterwards; hardwood and the Boards-screen checks run with it at 0.
+let cutTilt = 0;
 function bowOffset(x,L,bow){
-  if(!bow) return 0;
+  const tilt = cutTilt*(x/L);
+  if(!bow) return -tilt;
   const p = Math.min(0.9, Math.max(0.1, BOW_PEAK_FRAC)) * L;
   // piecewise parabola: zero at both ends, peak (= bow) at p with zero slope there, so the
   // curve stays smooth while the hump sits where it was actually measured on the log
   const t = x<=p ? (x-p)/p : (x-p)/(L-p);
-  return bow*(1-t*t);
+  return bow*(1-t*t) - tilt;
 }
 function sampleXs(L,n){ const xs=[]; for(let i=0;i<=n;i++) xs.push(L*i/n); return xs; }
 
@@ -359,16 +366,6 @@ function findBindingSlice(c,H,xs,L,dL,dS,bow){
   return best;
 }
 
-function groupByWidth(names, dims){
-  const map = {};
-  names.forEach(n=>{
-    const w = dims[n].w;
-    if(!map[w]) map[w]=[];
-    map[w].push(n);
-  });
-  return Object.entries(map).map(([w,ns])=>({width:parseFloat(w), names:ns})).sort((a,b)=>b.width-a.width);
-}
-
 function cantMaxHeightForWidth(c,W,xs,L,dL,dS,bow){
   let minVal=Infinity;
   for(const x of xs){
@@ -397,8 +394,6 @@ function findBestCantForWidth(W,xs,L,dL,dS,bow,cRange,step){
   return best;
 }
 
-function totalPercentOf(g, percents){ return g.names.reduce((s,n)=>s+(percents[n]||0),0); }
-
 // Searches width AND vertical offset together to find the single largest-area rectangle the
 // log's envelope will allow, with no reference to the board catalog at all. Used whenever no
 // selected board/beam combination fits, so the user gets a concrete "here's the biggest square
@@ -420,42 +415,286 @@ function maxInscribedRect(xs,L,dL,dS,bow){
   return best;
 }
 
-// The cant is built from every selected width group. If that combination is too wide for the
-// log, the group with the smallest share of the requested mix is dropped and it tries again.
-function chooseActiveGroups(groups, dims, percents, xs, L, dL, dS, bow, kerf, cRangeBase){
-  let activeGroups = groups.slice();
-  let cant=null, Wt=0;
-  while(activeGroups.length){
-    Wt = activeGroups.reduce((s,g)=>s+g.width,0) + kerf*(activeGroups.length-1);
-    cant = findBestCantForWidth(Wt, xs,L,dL,dS,bow, cRangeBase, 0.25);
-    // A cant is usable once the thinnest board in it will fit — not at some fixed depth. A
-    // hard 2" floor used to reject a log with 1.7" behind the cut, which holds two 1x courses.
-    const minH = Math.min(...activeGroups.flatMap(g=>g.names.map(n=>(dims[n]||{}).h||Infinity)));
-    if(cant && Number.isFinite(minH) && cant.H>=minH) break;
-    activeGroups.sort((a,b)=> totalPercentOf(a,percents)-totalPercentOf(b,percents));
-    activeGroups.shift();
-    cant=null;
+// ---- Softwood cant planner: the app picks the column mix and the cut-line tilt itself ----------
+// A "column" is one board type stacked to the cant's height. The cant is a row of columns; the
+// planner tries every multiset of selected types that fits the small end, at every cut-line tilt
+// worth trying, and scores the WHOLE plan — cant plus edged side boards — against the requested
+// mix (§4.5: a plan is only ever compared on everything it recovers, wings included).
+
+// Every multiset of selected types (repeats allowed) whose columns, with a kerf between them,
+// fit within maxW. Bounded: if the count explodes the maximum number of columns is reduced.
+function enumerateColumnConfigs(types, kerf, maxW){
+  let maxCols = 8;
+  for(;;){
+    const out=[]; let overflow=false;
+    (function rec(start,list,w){
+      if(overflow) return;
+      if(list.length){ out.push(list.slice()); if(out.length>6000){ overflow=true; return; } }
+      if(list.length>=maxCols) return;
+      for(let i=start;i<types.length;i++){
+        const nw = list.length ? w+kerf+types[i].w : types[i].w;
+        if(nw<=maxW+1e-9){ list.push(i); rec(i,list,nw); list.pop(); }
+      }
+    })(0,[],0);
+    if(!overflow || maxCols<=2) return out;
+    maxCols--;
   }
-  return {activeGroups, cant};
 }
 
+// Mix score: board feet, discounted by how far the achieved piece-count shares are from the
+// requested ones. d is half the summed absolute share error (0 = exact, 1 = disjoint).
+function mixScore(primaryCounts, bf, targets){
+  let tot=0; Object.keys(targets).forEach(n=>{ if(targets[n]>0) tot += primaryCounts[n]||0; });
+  if(tot<=0) return bf*0.01;
+  let d=0; Object.keys(targets).forEach(n=>{ if(targets[n]>0) d += Math.abs((primaryCounts[n]||0)/tot - targets[n]); });
+  const dist = Math.min(1, d/2);
+  return bf*(1-dist)*(1-dist);
+}
+
+// Returns {score, tilt, cfg, cant:{W,H,c}, segments, wings, ...} or null if nothing fits.
+// shortOpts is deliberately not used here: partial-length boards stay out of the score (§3.8)
+// and are added by the caller afterwards, once the plan is chosen.
+function planSoftwoodCant(env){
+  const {xs,L,dL,dS,bow,kerf,dims,types,fbNames,fallbackCandidates} = env;
+  if(!types.length) return null;
+  const targets = mixTargets(types);
+  const configs = enumerateColumnConfigs(types, kerf, dS);
+  if(!configs.length) return null;
+
+  // memoised column stack: its own type first, then any narrower-or-equal selected types in
+  // mix order, then unselected sizes as extras — all unrotated, so only sizes that fit as-is
+  const colMemo = {};
+  function column(ti, H){
+    const key = ti+'|'+Math.floor(H*100);
+    if(colMemo[key]) return colMemo[key];
+    const t = types[ti];
+    const others = types.filter((o,i)=> i!==ti && o.w<=t.w+1e-9 && o.h<=H+1e-9);
+    others.sort((a,b)=> b.pct-a.pct);
+    const fbs = fbNames.filter(n=> dims[n].w<=t.w+1e-9 && dims[n].h<=H+1e-9);
+    const packed = packZone(t.w, H, [t.name, ...others.map(o=>o.name)], fbs, dims, env.percents, kerf, false);
+    const bf = Object.entries(packed.primaryCounts).concat(Object.entries(packed.bonusCounts))
+      .reduce((s,[n,c])=> s + (c? boardFeet(dims[n].w,dims[n].h,L,c):0), 0);
+    return colMemo[key] = {packed, bf, primary:packed.primaryCounts, ok:(packed.primaryCounts[t.name]||0)>0};
+  }
+
+  // Score column mixes at one tilt, on the cant alone, and keep the best few. The search is
+  // two-stage so it stays quick on a phone: every tilt and every mix is first ranked on a coarse
+  // grid of stations and cut positions; only the shortlisted mixes at the best few tilts are
+  // then re-scored at full resolution, so what is finally planned is checked exactly as
+  // finely as every other fit test (the coarse pass only ever decides what gets looked at).
+  const apex = L*Math.min(0.9, Math.max(0.1, BOW_PEAK_FRAC));
+  const stride = Math.max(1, Math.round(xs.length/21));
+  const xsCoarse = xs.filter((x,i)=> i%stride===0 || i===xs.length-1 || Math.abs(x-apex)<1e-9);
+  function runTilt(t, shortlistN, xsUse, cfgList, cStep){
+    cutTilt = t;
+    const cRange = Math.max(bow*1.5,1) + Math.abs(t);
+    const cantMemo = {};
+    function cantFor(Wt){
+      const k = Wt.toFixed(3);
+      if(cantMemo[k]===undefined) cantMemo[k] = findBestCantForWidth(Wt,xsUse,L,dL,dS,bow,cRange,cStep);
+      return cantMemo[k];
+    }
+    const scored = [];
+    for(const cfg of cfgList){
+      const Wt = cfg.reduce((s,i)=>s+types[i].w,0) + kerf*(cfg.length-1);
+      const cant = cantFor(Wt);
+      if(!cant) continue;
+      let bf=0, ok=true; const prim={};
+      for(const i of cfg){
+        if(cant.H < types[i].h-1e-9){ ok=false; break; }
+        const st = column(i, cant.H);
+        if(!st.ok){ ok=false; break; }
+        bf += st.bf;
+        Object.entries(st.primary).forEach(([n,c])=>prim[n]=(prim[n]||0)+c);
+      }
+      if(!ok) continue;
+      scored.push({cfg, Wt, cant, score: mixScore(prim, bf, targets)});
+    }
+    scored.sort((a,b)=>b.score-a.score);
+    return scored.slice(0, shortlistN);
+  }
+
+  // Full evaluation of one candidate: build the cant, shrink it to its used height (§3.6), grow
+  // the edged side boards around it, and score everything.
+  function fullEval(item, t){
+    cutTilt = t;
+    const {cfg, Wt, cant} = item;
+    const order = cfg.slice().sort((a,b)=> types[b].w-types[a].w || types[b].h-types[a].h);
+    let xCursor = -Wt/2;
+    const raw = order.map(i=>{
+      const st = column(i, cant.H);
+      const placements = st.packed.placements.map(p=>({...p}));
+      const seg = {width:types[i].w, names:[types[i].name], cxIn:xCursor+types[i].w/2,
+        packed:{primaryCounts:{...st.packed.primaryCounts}, bonusCounts:{...st.packed.bonusCounts}, placements}};
+      xCursor += types[i].w + kerf;
+      return seg;
+    });
+    let actualH = Math.max(0, ...raw.map(seg=> seg.packed.placements.reduce((m,p)=>Math.max(m,p.y+p.height),0)));
+    if(actualH<=0 || actualH>cant.H) actualH = cant.H;
+    const actualC = cant.c + cant.H/2 - actualH/2;
+    const segments = raw.map(seg=>({...seg, cyIn:actualC}));
+    const prim0 = {};
+    segments.forEach(seg=> Object.entries(seg.packed.primaryCounts).forEach(([n,c])=>prim0[n]=(prim0[n]||0)+c));
+    const ctx = makeGrowCtx(types, fallbackCandidates, L, kerf, prim0);
+    const wings = growAllWings(Wt, actualH, actualC, types, fallbackCandidates, kerf, xs,L,dL,dS,bow, null, ctx);
+    const prim = {...prim0}; let bf=0;
+    segments.forEach(seg=>{
+      [seg.packed.primaryCounts, seg.packed.bonusCounts].forEach(cs=> Object.entries(cs).forEach(([n,c])=>{
+        if(c) bf += boardFeet(dims[n].w,dims[n].h,L,c);
+      }));
+    });
+    ['top','bottom','left','right'].forEach(side=> wings[side].forEach(p=>{
+      bf += boardFeet(dims[p.name].w,dims[p.name].h,L,1);
+      if(!p.bonus) prim[p.name]=(prim[p.name]||0)+1;
+    }));
+    return {score:mixScore(prim, bf, targets), tilt:t, cfg:order, Wt, cant:{W:Wt, H:actualH, c:actualC}, segments, wings, prim0};
+  }
+
+  // ---- search
+  const dropMax = 1.5*bow + (dL-dS)/2;
+  const tilts = [0];
+  if(bow>=0.25){
+    for(let t=-dropMax; t<=0.5*bow+1e-9; t+=0.5){ const r=Math.round(t*4)/4; if(!tilts.includes(r)) tilts.push(r); }
+  }
+  const coarseMemo = new Map();
+  function coarse(t){
+    if(!coarseMemo.has(t)) coarseMemo.set(t, runTilt(t, 8, xsCoarse, configs, 0.5));
+    return coarseMemo.get(t);
+  }
+  const perTilt = tilts.map(t=>({t, list:coarse(t)})).filter(x=>x.list.length);
+  if(!perTilt.length) return null;
+  perTilt.sort((a,b)=>b.list[0].score-a.list[0].score);
+  const finalists = perTilt.slice(0,4).map(x=>x.t);
+  if(!finalists.includes(0) && perTilt.some(x=>x.t===0)) finalists.push(0);
+  let best=null;
+  const tried = new Set();
+  function tryTilt(t){
+    t = Math.round(t*100)/100;
+    if(tried.has(t)) return;
+    tried.add(t);
+    const short = coarse(t);
+    if(!short.length) return;
+    // full resolution, on the shortlisted mixes only
+    runTilt(t, 5, xs, short.map(it=>it.cfg), 0.25).forEach(it=>{
+      const r = fullEval(it,t); if(!best || r.score>best.score+1e-9) best=r;
+    });
+  }
+  finalists.forEach(tryTilt);
+  if(best && bow>=0.25){ const b0=best.tilt; tryTilt(b0-0.25); tryTilt(b0+0.25); }
+  cutTilt = 0;
+  return best;
+}
+
+// Where the planned cut line sits against the pith at each end, and how wide the log's chord is
+// at the top face of the cant there. A sawyer can check the second figure with a tape: the two
+// ends should read about the same when the tilt is right.
+function cutLineReadout(c,H,L,dL,dS,bow){
+  const at = x=>{
+    const pith = bowOffset(x,L,bow);
+    const r = taperDia(x,L,dL,dS)/2;
+    const e = (c+H/2) - pith;
+    return {off:c-pith, chord: e<r ? 2*Math.sqrt(r*r-e*e) : 0};
+  };
+  const a = at(0), b = at(L);
+  return {offL:a.off, offS:b.off, topL:a.chord, topS:b.chord};
+}
+
+// ---- Beam placement ----------------------------------------------------------------------
+// A beam is a Wb x Hb rectangle. Like the cant, it is free to sit anywhere up and down the log
+// and to ride a tilted cut line (cutTilt), so both are searched rather than fixed:
+//   boxed heart          the pith stays inside the beam at every station;
+//   free of heart center the beam lies wholly on one side of the pith, 0.05" clear.
+// Everything below works on a precomputed table of the log (radius and pith at each station), so
+// the Boards screen can call it on every keystroke. The planner and the Boards screen both go
+// through beamBestC / beamTilts, which is what keeps their answers identical (§4.8).
+function beamGeo(xs,L,dL,dS,bow){
+  const saved = cutTilt; cutTilt = 0;                 // pith at tilt 0; tilt is applied per query
+  const n = xs.length, r = new Float64Array(n), p = new Float64Array(n), f = new Float64Array(n);
+  for(let i=0;i<n;i++){ r[i]=taperDia(xs[i],L,dL,dS)/2; p[i]=bowOffset(xs[i],L,bow); f[i]=xs[i]/L; }
+  cutTilt = saved;
+  return {n,r,p,f};
+}
+
+// Same tilt range the cant planner searches; the straight cut (0) always comes first, so on a tie
+// it is the one kept.
+function beamTilts(bow,dL,dS){
+  const out = [0];
+  if(bow>=0.25){
+    const dropMax = 1.5*bow + (dL-dS)/2;
+    for(let t=-dropMax; t<=0.5*bow+1e-9; t+=0.25){ const q=Math.round(t*4)/4; if(q!==0) out.push(q); }
+  }
+  return out;
+}
+
+// Widest beam of height H whose centre is at c, on a cut tilted by t (0 if it does not fit).
+function beamWidthAt(g,c,t,H){
+  const h2 = H/2;
+  let m = Infinity;
+  for(let i=0;i<g.n;i++){
+    const e = Math.abs(c-(g.p[i]-t*g.f[i])) + h2, r = g.r[i];
+    if(e>=r) return 0;
+    const v = r*r-e*e; if(v<m) m=v;
+  }
+  return 2*Math.sqrt(m);
+}
+
+// Best vertical position for a beam of height H at tilt t: {w, c}. At every station the width falls
+// away as the beam moves off the pith, so the best position is a single peak — a ternary search
+// inside the range where the beam clears the log everywhere finds it exactly.
+function beamBestC(g,t,H,placement){
+  const h2 = H/2;
+  let pmin=Infinity, pmax=-Infinity, lo=-Infinity, hi=Infinity;
+  for(let i=0;i<g.n;i++){
+    const p = g.p[i]-t*g.f[i], room = g.r[i]-h2;
+    if(room<=0) return {w:0, c:0};
+    if(p<pmin) pmin=p; if(p>pmax) pmax=p;
+    if(p-room>lo) lo=p-room;
+    if(p+room<hi) hi=p+room;
+  }
+  if(placement==='boxed'){
+    if(pmax-h2>lo) lo=pmax-h2;                         // pith must stay inside the beam
+    if(pmin+h2<hi) hi=pmin+h2;
+    if(lo>hi+1e-9) return {w:0, c:0};
+    let a=lo, b=Math.max(lo,hi);
+    for(let k=0;k<22;k++){
+      const m1=a+(b-a)/3, m2=b-(b-a)/3;
+      if(beamWidthAt(g,m1,t,H) < beamWidthAt(g,m2,t,H)) a=m1; else b=m2;
+    }
+    const c=(a+b)/2;
+    return {w:beamWidthAt(g,c,t,H), c};
+  }
+  // free of heart center: moving away from the pith only narrows the beam, so the two best
+  // positions are the ones that just clear it, above or below
+  const cLow = pmin-0.05-h2, cHigh = pmax+0.05+h2;
+  const wl = beamWidthAt(g,cLow,t,H), wh = beamWidthAt(g,cHigh,t,H);
+  return wl>=wh ? {w:wl, c:cLow} : {w:wh, c:cHigh};
+}
+
+function beamBestPlacement(g,H,placement,tilts){
+  let best = {w:0, c:0, t:0};
+  for(const t of tilts){ const r=beamBestC(g,t,H,placement); if(r.w>best.w) best={w:r.w, c:r.c, t}; }
+  return best;
+}
+
+// Where a Wb x Hb beam can go. Returns every placement worth scoring: the straight cut if it
+// fits, plus the roomiest tilted ones. The planner picks among them on the whole plan.
 function placeBeam(Wb,Hb,placement,xs,L,dL,dS,bow){
-  let c;
-  if(placement==='boxed'){ c=0; }
-  else {
-    const cLow = -(Hb/2)-0.05;
-    const cHigh = bow+Hb/2+0.05;
-    const wLow = cantMaxWidth(cLow,Hb,xs,L,dL,dS,bow);
-    const wHigh = cantMaxWidth(cHigh,Hb,xs,L,dL,dS,bow);
-    c = wLow>=wHigh ? cLow : cHigh;
+  const g = beamGeo(xs,L,dL,dS,bow), tilts = beamTilts(bow,dL,dS);
+  const feas = [];
+  for(const t of tilts){
+    const r = beamBestC(g,t,Hb,placement);
+    if(r.w >= Wb-1e-9) feas.push({t, c:r.c, slack:r.w-Wb});
   }
-  const fitW = cantMaxWidth(c,Hb,xs,L,dL,dS,bow);
-  if(fitW < Wb) return {fits:false,c};
-  return {fits:true,c};
+  if(!feas.length){ const b = beamBestPlacement(g,Hb,placement,tilts); return {fits:false, c:b.c, tilt:b.t, options:[]}; }
+  const options = [
+    ...feas.filter(o=>o.t===0),
+    ...feas.filter(o=>o.t!==0).sort((a,b)=>b.slack-a.slack).slice(0,3)
+  ];
+  return {fits:true, c:options[0].c, tilt:options[0].t, options};
 }
 
-// ---- Live beam-fit helpers (Boards screen). Same geometry as placeBeam, so what the
-// inline checker says always matches what the planner will conclude on the Results page.
+// ---- Live beam-fit helpers (Boards screen). Same search as placeBeam, so what the inline
+// checker says always matches what the planner will conclude on the Results page.
 function beamEnvelopeFor(beams,kerf){
   if(!beams.length) return null;
   if(beams.length===1) return {W:beams[0].w, H:beams[0].h};
@@ -464,27 +703,27 @@ function beamEnvelopeFor(beams,kerf){
 
 function beamMaxWidthAt(H, placement, xs,L,dL,dS,bow){
   if(H<=0) return 0;
-  if(placement==='boxed') return cantMaxWidth(0,H,xs,L,dL,dS,bow);
-  const cLow=-(H/2)-0.05, cHigh=bow+H/2+0.05;
-  return Math.max(cantMaxWidth(cLow,H,xs,L,dL,dS,bow), cantMaxWidth(cHigh,H,xs,L,dL,dS,bow));
+  return beamBestPlacement(beamGeo(xs,L,dL,dS,bow), H, placement, beamTilts(bow,dL,dS)).w;
 }
 
 // Largest H such that a beam wNeed wide still fits (max width shrinks as H grows, so a
 // simple bisection converges). Rounded down to 1/4" so the suggestion always really fits.
 function beamMaxHeightFor(wNeed, placement, xs,L,dL,dS,bow){
+  const g = beamGeo(xs,L,dL,dS,bow), tilts = beamTilts(bow,dL,dS);
   let lo=0, hi=Math.max(dL,dS);
-  for(let i=0;i<40;i++){
+  for(let i=0;i<30;i++){
     const mid=(lo+hi)/2;
-    if(beamMaxWidthAt(mid,placement,xs,L,dL,dS,bow) >= wNeed) lo=mid; else hi=mid;
+    if(beamBestPlacement(g,mid,placement,tilts).w >= wNeed) lo=mid; else hi=mid;
   }
   return Math.floor(lo*4)/4;
 }
 
 function beamMaxSquare(placement, xs,L,dL,dS,bow){
+  const g = beamGeo(xs,L,dL,dS,bow), tilts = beamTilts(bow,dL,dS);
   let lo=0, hi=Math.max(dL,dS);
-  for(let i=0;i<40;i++){
+  for(let i=0;i<30;i++){
     const mid=(lo+hi)/2;
-    if(beamMaxWidthAt(mid,placement,xs,L,dL,dS,bow) >= mid) lo=mid; else hi=mid;
+    if(beamBestPlacement(g,mid,placement,tilts).w >= mid) lo=mid; else hi=mid;
   }
   return Math.floor(lo*4)/4;
 }
@@ -498,6 +737,15 @@ function shortOptsFor(L){
   if(!as.enabled) return null;
   const pct = Math.min(95, Math.max(10, as.minPct ?? 50));
   return { minLen: L*pct/100 };
+}
+
+// Centre of gravity along the log, measured from the large end: the centroid of a truncated cone,
+// L(R1² + 2R1R2 + 3R2²) / 4(R1² + R1R2 + R2²). Equal ends give L/2; it moves toward the large end
+// as the taper grows. Bow only shifts the pith sideways, so every cross-section keeps its area and
+// the bow does not change this. Assumes even density from end to end. Clamped like the planners.
+function logCenterOfGravity(dL,dS,L){
+  const R1 = Math.max(dL||0,0.5)/2, R2 = Math.max(dS||0,0.5)/2, len = Math.max(L||0,1);
+  return len*(R1*R1 + 2*R1*R2 + 3*R2*R2) / (4*(R1*R1 + R1*R2 + R2*R2));
 }
 
 function logVolumeBF(dL,dS,L){
@@ -552,6 +800,10 @@ function longestRun(xs, valueAt, need){
 // preselected catalog widths — replaces the old independent-rectangle pocket search to match
 // the user's real process of squaring off the next board in each direction and stepping down
 // in size as the log narrows, instead of pre-solving one big secondary "cant" per side.
+//
+// Full-length side courses are sawn as live-edge flitches the full width the log allows at that
+// level, then EDGED into catalog widths of the same thickness (edgeRow). Partial-length courses
+// (shortOpts) are unchanged: a run of identical boards at the run's tightest width.
 function growthCandidates(names, dims, percents){
   return names.filter(n=>dims[n] && dims[n].w>MIN_DIM && dims[n].h>MIN_DIM)
     .map(n=>({name:n, w:dims[n].w, h:dims[n].h, value:dims[n].value||0, pct:percents[n]||0}))
@@ -561,7 +813,80 @@ function growthCandidates(names, dims, percents){
     });
 }
 
-function growVerticalCourses(direction, startY, xs,L,dL,dS,bow, candidates, kerf, opts){
+// Target share per selected type (by piece count). Types with a % get that share; if nobody has
+// a % every selected type is weighted equally; 0% types are fillers (no target) when others
+// have one — same rules as §3.3.
+function mixTargets(cands){
+  const anyPct = cands.some(c=>c.pct>0);
+  const raw = {}; let tot=0;
+  cands.forEach(c=>{ raw[c.name] = anyPct ? (c.pct>0?c.pct:0) : 1; tot += raw[c.name]; });
+  const t = {}; cands.forEach(c=>{ t[c.name] = tot>0 ? raw[c.name]/tot : 0; });
+  return t;
+}
+
+// The edging context carries the running tally of boards per size, so every course of a plan
+// edges against the same shared mix instead of each one restarting from zero.
+function makeGrowCtx(cands, fbCands, L, kerf, initialCounts){
+  return {cands, fb:fbCands, target:mixTargets(cands), tally:Object.assign({}, initialCounts||{}), L, kerf};
+}
+
+function rowSpan(row, kerf){ return row.reduce((s,b)=>s+b.w,0) + kerf*Math.max(0,row.length-1); }
+
+// Edge one flitch of usable width `avail` and thickness `h` into boards. Returns [{name,w,bonus}].
+// Selected sizes: largest-deficit greedy against the shared tally (§3.3). Extras (bonusOnly):
+// the exhaustive best-value combination. Whatever strip is left over is then filled with
+// unselected same-thickness sizes, reported as extras (§3.4).
+function edgeRow(avail, h, cands, ctx, bonusOnly){
+  const kerf = ctx.kerf, L = ctx.L;
+  const same = cands.filter(c=>Math.abs(c.h-h)<1e-6 && c.w<=avail+1e-9);
+  const out = [];
+  if(same.length){
+    if(bonusOnly){
+      const t = same.slice().sort((a,b)=>b.w-a.w);
+      let best = {v:-1, w:0, list:[]};
+      (function dfs(i,list,w,v){
+        if(v>best.v+1e-9 || (Math.abs(v-best.v)<=1e-9 && w>best.w+1e-9)) best = {v, w, list:list.slice()};
+        for(let j=i;j<t.length;j++){
+          const need = list.length ? w+kerf+t[j].w : t[j].w;
+          if(need<=avail+1e-9){
+            list.push(t[j]);
+            dfs(j, list, need, v + boardFeet(t[j].w,t[j].h,L,1)*(t[j].value||1));
+            list.pop();
+          }
+        }
+      })(0,[],0,0);
+      best.list.forEach(c=>out.push({name:c.name, w:c.w, bonus:true}));
+    } else {
+      let rem = avail;
+      for(let guard=0; guard<80; guard++){
+        const fit = same.filter(c=> (out.length?kerf:0)+c.w <= rem+1e-9);
+        if(!fit.length) break;
+        const tg = fit.filter(c=>(ctx.target[c.name]||0)>0);
+        let pick;
+        if(tg.length){
+          const tot = Object.values(ctx.tally).reduce((s,v)=>s+v,0) + 1;
+          const def = c=> ctx.target[c.name] - (ctx.tally[c.name]||0)/tot;
+          pick = tg.reduce((b,c)=> def(c)>def(b)+1e-12 ? c : b);
+        } else pick = fit.slice().sort((a,b)=>b.w-a.w)[0];
+        rem -= (out.length?kerf:0) + pick.w;
+        out.push({name:pick.name, w:pick.w, bonus:false});
+        ctx.tally[pick.name] = (ctx.tally[pick.name]||0)+1;
+      }
+    }
+  }
+  if(!bonusOnly && ctx.fb && ctx.fb.length){
+    const fbs = ctx.fb.filter(c=>Math.abs(c.h-h)<1e-6).sort((a,b)=>b.w-a.w);
+    for(let guard=0; guard<40; guard++){
+      const rem = avail - (out.length ? rowSpan(out,kerf)+kerf : 0);
+      const f = fbs.find(c=>c.w<=rem+1e-9);
+      if(!f) break;
+      out.push({name:f.name, w:f.w, bonus:true});
+    }
+  }
+  return out;
+}
+
+function growVerticalCourses(direction, startY, xs,L,dL,dS,bow, candidates, kerf, opts, ctx, bonusOnly){
   const minLen = (opts && opts.minLen) || 0;   // 0 = full-length boards only
   let cursor = startY;
   const placed = [];
@@ -579,12 +904,22 @@ function growVerticalCourses(direction, startY, xs,L,dL,dS,bow, candidates, kerf
       }
     }
     if(!chosen) break;
-    const stepW = chosen.w+kerf;
-    const perRow = Math.max(1, Math.floor((chosenAvailW+kerf)/stepW));
     const rowY = direction>0 ? cursor : cursor - chosen.h;
-    for(let i=0;i<perRow;i++){
-      placed.push({name:chosen.name, width:chosen.w, height:chosen.h, cxIn:-chosenAvailW/2+chosen.w/2+i*stepW, cyIn:rowY+chosen.h/2, rotated:false,
-        ...(chosenRun ? {len:chosenRun.len, x0:chosenRun.x0} : {})});
+    if(minLen>0 || !ctx){
+      const stepW = chosen.w+kerf;
+      const perRow = Math.max(1, Math.floor((chosenAvailW+kerf)/stepW));
+      for(let i=0;i<perRow;i++){
+        placed.push({name:chosen.name, width:chosen.w, height:chosen.h, cxIn:-chosenAvailW/2+chosen.w/2+i*stepW, cyIn:rowY+chosen.h/2, rotated:false,
+          ...(chosenRun ? {len:chosenRun.len, x0:chosenRun.x0} : {})});
+      }
+    } else {
+      const row = edgeRow(chosenAvailW, chosen.h, candidates, ctx, bonusOnly);
+      if(!row.length) break;
+      let x = -rowSpan(row,kerf)/2;
+      row.forEach(b=>{
+        placed.push({name:b.name, width:b.w, height:chosen.h, cxIn:x+b.w/2, cyIn:rowY+chosen.h/2, rotated:false, bonus:!!b.bonus});
+        x += b.w + kerf;
+      });
     }
     cursor = direction>0 ? cursor+chosen.h+kerf : cursor-chosen.h-kerf;
   }
@@ -595,7 +930,8 @@ function growVerticalCourses(direction, startY, xs,L,dL,dS,bow, candidates, kerf
 // the flats left by those cuts bound what is left: a side board can only occupy the cant's own
 // height band. Sizing these against the round log's full height instead would hand the corners
 // to two different boards at once — the same wood counted twice, and a cut that cannot be made.
-function growHorizontalCourses(direction, startX, cantC, cantH, xs,L,dL,dS,bow, candidates, kerf, opts){
+// The band limit applies to the whole flitch, so the height handed to edgeRow is already clamped.
+function growHorizontalCourses(direction, startX, cantC, cantH, xs,L,dL,dS,bow, candidates, kerf, opts, ctx, bonusOnly){
   const minLen = (opts && opts.minLen) || 0;
   let cursor = startX;
   const placed = [];
@@ -614,30 +950,42 @@ function growHorizontalCourses(direction, startX, cantC, cantH, xs,L,dL,dS,bow, 
       }
     }
     if(!chosen) break;
-    const stepH = chosen.w+kerf;
-    const perCol = Math.max(1, Math.floor((chosenAvailH+kerf)/stepH));
     const colX = direction>0 ? cursor : cursor-chosen.h;
-    for(let i=0;i<perCol;i++){
-      placed.push({name:chosen.name, width:chosen.h, height:chosen.w, cxIn:colX+chosen.h/2, cyIn:cantC-chosenAvailH/2+chosen.w/2+i*stepH, rotated:true,
-        ...(chosenRun ? {len:chosenRun.len, x0:chosenRun.x0} : {})});
+    if(minLen>0 || !ctx){
+      const stepH = chosen.w+kerf;
+      const perCol = Math.max(1, Math.floor((chosenAvailH+kerf)/stepH));
+      for(let i=0;i<perCol;i++){
+        placed.push({name:chosen.name, width:chosen.h, height:chosen.w, cxIn:colX+chosen.h/2, cyIn:cantC-chosenAvailH/2+chosen.w/2+i*stepH, rotated:true,
+          ...(chosenRun ? {len:chosenRun.len, x0:chosenRun.x0} : {})});
+      }
+    } else {
+      const row = edgeRow(chosenAvailH, chosen.h, candidates, ctx, bonusOnly);
+      if(!row.length) break;
+      let y = cantC - rowSpan(row,kerf)/2;
+      row.forEach(b=>{
+        placed.push({name:b.name, width:chosen.h, height:b.w, cxIn:colX+chosen.h/2, cyIn:y+b.w/2, rotated:true, bonus:!!b.bonus});
+        y += b.w + kerf;
+      });
     }
     cursor = cursor + direction*(chosen.h+kerf);
   }
   return {placed, endCursor:cursor};
 }
 
-function growAllWings(Wb,Hb,c, primary, fallbackCands, kerf, xs,L,dL,dS,bow, shortOpts){
+function growAllWings(Wb,Hb,c, primary, fallbackCands, kerf, xs,L,dL,dS,bow, shortOpts, ctx){
   const results = { top:[], bottom:[], left:[], right:[] };
+  // extras are edged on their own: no mix tally, no further extras beneath them
+  const fbCtx = ctx ? Object.assign({}, ctx, {fb:[]}) : null;
   const sides = [
-    {key:'top',    start:c+Hb/2+kerf,    grow:(s,cands,o)=>growVerticalCourses(1,s,xs,L,dL,dS,bow,cands,kerf,o)},
-    {key:'bottom', start:c-Hb/2-kerf,    grow:(s,cands,o)=>growVerticalCourses(-1,s,xs,L,dL,dS,bow,cands,kerf,o)},
-    {key:'right',  start:Wb/2+kerf,      grow:(s,cands,o)=>growHorizontalCourses(1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o)},
-    {key:'left',   start:-(Wb/2+kerf),   grow:(s,cands,o)=>growHorizontalCourses(-1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o)}
+    {key:'top',    start:c+Hb/2+kerf,    grow:(s,cands,o,cx,b)=>growVerticalCourses(1,s,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
+    {key:'bottom', start:c-Hb/2-kerf,    grow:(s,cands,o,cx,b)=>growVerticalCourses(-1,s,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
+    {key:'right',  start:Wb/2+kerf,      grow:(s,cands,o,cx,b)=>growHorizontalCourses(1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
+    {key:'left',   start:-(Wb/2+kerf),   grow:(s,cands,o,cx,b)=>growHorizontalCourses(-1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o,cx,b)}
   ];
   sides.forEach(side=>{
-    const g1 = side.grow(side.start, primary, null);
-    g1.placed.forEach(p=>results[side.key].push({...p,bonus:false}));
-    const g2 = side.grow(g1.endCursor, fallbackCands, null);
+    const g1 = side.grow(side.start, primary, null, ctx, false);
+    g1.placed.forEach(p=>results[side.key].push({...p,bonus:!!p.bonus}));
+    const g2 = side.grow(g1.endCursor, fallbackCands, null, fbCtx, true);
     g2.placed.forEach(p=>results[side.key].push({...p,bonus:true}));
     // Once no selected size makes full length, keep going with the same sizes cut shorter,
     // out into the material only the fat end of the log can supply.
@@ -656,10 +1004,11 @@ function wingSideSummary(list){
   return {w:maxX-minX, h:maxY-minY, count:list.length};
 }
 
-function runSoftwood(){
+function runSoftwoodInner(){
   const dL = Math.max(state.log.largeDia||0, 0.5), dS = Math.max(state.log.smallDia||0, 0.5), L = Math.max(state.log.length||0, 1), bow = state.log.bow||0;
   const bowPeak = state.log.bowPeak ?? 50;
   BOW_PEAK_FRAC = bowPeak/100;
+  cutTilt = 0;
   const xs = planStations(L);
   const kerf = Math.max(0, (state.softwood.kerfOverride ?? state.settings.kerf) || 0);
   const dims = state.settings.dims;
@@ -670,10 +1019,11 @@ function runSoftwood(){
   const shortOpts = shortOptsFor(L);
   const primaryCandidates = growthCandidates(selectedNames, dims, percents);
   const fallbackCandidates = fallbackNames.filter(n=>dims[n]&&dims[n].w>MIN_DIM&&dims[n].h>MIN_DIM)
-    .map(n=>({name:n,w:dims[n].w,h:dims[n].h}));
+    .map(n=>({name:n,w:dims[n].w,h:dims[n].h,value:dims[n].value||0}));
 
   let beamResults = [];
   let usedBeamEnvelope = null;
+  let beamOptions = null;   // placements (position + tilt) the beam can take; the best whole plan wins
   const beams = state.softwood.beams;
   // A cleared or negative beam field is not a beam. Without this a 0x0 beam "fits", becomes the
   // planning envelope and suppresses the whole cant; a negative one yields negative board feet.
@@ -686,14 +1036,14 @@ function runSoftwood(){
   } else if(beams.length===1){
     const b = beams[0];
     const r = placeBeam(b.w,b.h,b.placement,xs,L,dL,dS,bow);
-    beamResults.push({...b, ...r});
-    if(r.fits) usedBeamEnvelope = {Wb:b.w,Hb:b.h,c:r.c};
+    beamResults.push({...b, fits:r.fits, c:r.c});
+    if(r.fits){ usedBeamEnvelope = {Wb:b.w,Hb:b.h,c:r.c}; beamOptions = r.options; }
   } else if(beams.length===2){
     const H = Math.max(beams[0].h, beams[1].h);
     const Wtot = beams[0].w + beams[1].w + kerf;
     const r = placeBeam(Wtot,H,pairPlacement,xs,L,dL,dS,bow);
     beams.forEach(b=>beamResults.push({...b, placement:pairPlacement, fits:r.fits, c:r.c}));
-    if(r.fits) usedBeamEnvelope = {Wb:Wtot,Hb:H,c:r.c};
+    if(r.fits){ usedBeamEnvelope = {Wb:Wtot,Hb:H,c:r.c}; beamOptions = r.options; }
   }
 
   let wingResults = { top:[], bottom:[], left:[], right:[] };
@@ -701,40 +1051,58 @@ function runSoftwood(){
   let segments = [];
   let envelope = null;
   let noFitRect = null;
+  let cutLine = null;
   const anyBeamInfeasible = beamResults.some(b=>!b.fits);
 
   if(usedBeamEnvelope && !anyBeamInfeasible){
-    const {Wb,Hb,c} = usedBeamEnvelope;
-    wingResults = growAllWings(Wb,Hb,c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, shortOpts);
+    const {Wb,Hb} = usedBeamEnvelope;
+    const opts = (beamOptions && beamOptions.length) ? beamOptions : [{c:usedBeamEnvelope.c, t:0}];
+    // Same rule as the cant planner (§4.5): placements are compared on everything the plan
+    // recovers around the beam, side boards included. The straight cut is listed first and
+    // only loses to a tilted one that really scores higher.
+    const targets = mixTargets(primaryCandidates);
+    let pick = null;
+    for(const o of opts){
+      cutTilt = o.t;
+      const wings = growAllWings(Wb,Hb,o.c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, null,
+        makeGrowCtx(primaryCandidates, fallbackCandidates, L, kerf, {}));
+      const prim = {}; let bf = 0;
+      ['top','bottom','left','right'].forEach(side=> wings[side].forEach(p=>{
+        bf += boardFeet(dims[p.name].w, dims[p.name].h, L, 1);
+        if(!p.bonus) prim[p.name] = (prim[p.name]||0)+1;
+      }));
+      const score = mixScore(prim, bf, targets);
+      if(!pick || score > pick.score+1e-9) pick = {o, wings, score};
+    }
+    cutTilt = pick.o.t;
+    const c = pick.o.c;
+    usedBeamEnvelope.c = c;
+    beamResults.forEach(b=>{ if(b.fits) b.c = c; });
+    wingResults = pick.wings;
+    if(shortOpts && shortOpts.minLen>0){
+      // partial lengths were kept out of the comparison; add them to the chosen placement only
+      wingResults = growAllWings(Wb,Hb,c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, shortOpts,
+        makeGrowCtx(primaryCandidates, fallbackCandidates, L, kerf, {}));
+    }
+    cutLine = {tilt:pick.o.t, ...cutLineReadout(c, Hb, L,dL,dS,bow)};
     const slice = findBindingSlice(c,Hb,xs,L,dL,dS,bow);
     envelope = {r:slice.r, y:slice.y, x:slice.x};
   } else if(!beams.length && selectedNames.length){
-    const groups = groupByWidth(selectedNames,dims);
-    const {activeGroups, cant} = chooseActiveGroups(groups, dims, percents, xs,L,dL,dS,bow,kerf, Math.max(bow*1.5,1));
-    if(cant){
-      const Wt = activeGroups.reduce((s,g)=>s+g.width,0) + kerf*(activeGroups.length-1);
-      let xCursor = -Wt/2;
-      const rawSegments = activeGroups.map(g=>{
-        const packed = packZone(g.width, cant.H, buildOrder(g.names,dims,percents), [], dims, percents, kerf, true);
-        const seg = {width:g.width, names:g.names, cxIn:xCursor+g.width/2, packed};
-        xCursor += g.width + kerf;
-        return seg;
-      });
-
-      // shrink the cant to the actual used height (tallest segment) before evaluating wings,
-      // so leftover material inside the theoretical cant becomes available to the wing growth
-      const usedHeights = rawSegments.map(seg=>
-        seg.packed.placements.reduce((m,p)=>Math.max(m, p.y+p.height), 0)
-      );
-      let actualH = Math.max(0, ...usedHeights);
-      if(actualH<=0 || actualH>cant.H) actualH = cant.H;
-      const topEdge = cant.c + cant.H/2;
-      const actualC = topEdge - actualH/2;
-
-      mainCant = {W:Wt, H:actualH, c:actualC};
-      segments = rawSegments.map(seg=>({...seg, cyIn:actualC}));
-      wingResults = growAllWings(Wt, actualH, actualC, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, shortOpts);
-      const slice = findBindingSlice(actualC, actualH, xs,L,dL,dS,bow);
+    const plan = planSoftwoodCant({xs,L,dL,dS,bow,kerf,dims,percents,types:primaryCandidates,fbNames:fallbackNames,fallbackCandidates});
+    if(plan){
+      // the plan was scored at its own tilt; everything below (binding slice, partial lengths,
+      // the readout) must see the same sheared pith
+      cutTilt = plan.tilt;
+      mainCant = plan.cant;
+      segments = plan.segments;
+      wingResults = plan.wings;
+      if(shortOpts && shortOpts.minLen>0){
+        // partial lengths were kept out of the search; add them to the chosen plan only
+        wingResults = growAllWings(mainCant.W, mainCant.H, mainCant.c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, shortOpts,
+          makeGrowCtx(primaryCandidates, fallbackCandidates, L, kerf, plan.prim0));
+      }
+      cutLine = {tilt:plan.tilt, ...cutLineReadout(mainCant.c, mainCant.H, L,dL,dS,bow)};
+      const slice = findBindingSlice(mainCant.c, mainCant.H, xs,L,dL,dS,bow);
       envelope = {r:slice.r, y:slice.y, x:slice.x};
     }
   }
@@ -805,10 +1173,17 @@ function runSoftwood(){
     beamResults, beamBF: Math.round(beamBF), mainCant, segments, wingResults, yieldPct: Math.min(yieldPct,100),
     areaUtilPct: Math.min(areaUtilPct,100),
     shortBoards, shortBF: Math.round(shortBF), shortValue: Math.round(shortValue),
-    kerf, dL, dS, L, bow, bowPeak, beamEnvelope: usedBeamEnvelope, envelope, noFitRect,
+    kerf, dL, dS, L, bow, bowPeak, tilt: cutLine ? cutLine.tilt : 0, cutLine, beamEnvelope: usedBeamEnvelope, envelope, noFitRect,
     fits: !!(usedBeamEnvelope && !anyBeamInfeasible) || !!mainCant,
     totalValue: Math.round(totalValue)
   };
+}
+
+// cutTilt is shared state read by every fit test, so whatever happens inside a plan it must never
+// leak out: the Boards screen and the hardwood planner both assume it is 0.
+function runSoftwood(){
+  try{ return runSoftwoodInner(); }
+  finally{ cutTilt = 0; }
 }
 
 function verticalPocketHeight(innerY,direction,subW,xs,L,dL,dS,bow){
@@ -829,6 +1204,7 @@ function runHardwood(){
   const dL = Math.max(state.log.largeDia||0, 0.5), dS = Math.max(state.log.smallDia||0, 0.5), L = Math.max(state.log.length||0, 1), bow = state.log.bow||0;
   const bowPeak = state.log.bowPeak ?? 50;
   BOW_PEAK_FRAC = bowPeak/100;
+  cutTilt = 0;
   const xs = planStations(L);
   const kerf = Math.max(0, (state.hardwood.kerfOverride ?? state.settings.kerf) || 0);
   const dims = state.settings.dims;
@@ -1138,7 +1514,7 @@ function renderLog(){
       </div>
       <div class="grid2 row">
         <div class="field"><label>Bow peak position</label><input type="number" step="5" min="10" max="90" id="bp" value="${state.log.bowPeak ?? 50}"><span class="unit">% from large end</span></div>
-        <div class="field"></div>
+        <div class="field"><label>Center of gravity</label><input type="text" readonly id="cg" aria-label="Center of gravity from the large end"><span class="unit" id="cg-unit"></span></div>
       </div>
       <label>Species</label>
       <div class="seg">
@@ -1161,10 +1537,16 @@ function renderLog(){
     </details>
   </div>`);
 
+  function updateCg(){
+    const lg = state.log, len = Math.max(lg.length||0,1), cg = logCenterOfGravity(lg.largeDia, lg.smallDia, lg.length);
+    wrap.querySelector('#cg').value = fmt(cg,1);
+    wrap.querySelector('#cg-unit').textContent = `in · ${fmt(100*cg/len,0)}% from large end`;
+  }
   const inputs = { ld:'largeDia', sd:'smallDia', ln:'length', bw:'bow', bp:'bowPeak' };
   Object.entries(inputs).forEach(([id,key])=>{
-    wrap.querySelector('#'+id).oninput = e=>{ state.log[key]=parseFloat(e.target.value)||0; drawProfile(wrap.querySelector('#profile')); saveLog(); };
+    wrap.querySelector('#'+id).oninput = e=>{ state.log[key]=parseFloat(e.target.value)||0; updateCg(); drawProfile(wrap.querySelector('#profile')); saveLog(); };
   });
+  updateCg();
   wrap.querySelector('#sw-btn').onclick=()=>{ state.log.species='softwood'; saveLog(); renderAll(); };
   wrap.querySelector('#hw-btn').onclick=()=>{ state.log.species='hardwood'; saveLog(); renderAll(); };
 
@@ -1178,6 +1560,7 @@ function drawProfile(canvas){
   ctx.clearRect(0,0,W,H);
   const {largeDia:dL, smallDia:dS, length:L, bow} = state.log;
   BOW_PEAK_FRAC = (state.log.bowPeak ?? 50)/100;
+  cutTilt = 0;
   const pad=70;
   const scaleX = (W-2*pad)/L;
   const maxDia = Math.max(dL,dS,1);
@@ -1274,6 +1657,9 @@ function renderSpecies(){
   return state.log.species==='softwood' ? renderSoftwoodOptions() : renderHardwoodOptions();
 }
 
+// the log-only part of the beam hint, remembered between keystrokes
+let beamHintCache = {key:null, text:''};
+
 function renderSoftwoodOptions(){
   const sw = state.softwood;
   const wrap = el(`<div>
@@ -1332,6 +1718,7 @@ function renderSoftwoodOptions(){
   // Shared geometry context for the live beam-fit checks — clamped exactly like runSoftwood
   function beamGeomCtx(){
     BOW_PEAK_FRAC = (state.log.bowPeak ?? 50)/100;
+    cutTilt = 0;
     const dL=Math.max(state.log.largeDia||0,0.5), dS=Math.max(state.log.smallDia||0,0.5);
     const L=Math.max(state.log.length||0,1), bow=state.log.bow||0;
     return {dL,dS,L,bow, xs:planStations(L), kerf:Math.max(0,(sw.kerfOverride ?? state.settings.kerf)||0)};
@@ -1341,7 +1728,13 @@ function renderSoftwoodOptions(){
   function updateBeamUI(){
     const g = beamGeomCtx();
     const hint = wrap.querySelector('#beam-max-hint');
-    if(hint) hint.textContent = `Largest square beam this log allows: ${fmt(beamMaxSquare('boxed',g.xs,g.L,g.dL,g.dS,g.bow),2)}" boxed heart · ${fmt(beamMaxSquare('fohc',g.xs,g.L,g.dL,g.dS,g.bow),2)}" free of heart center.`;
+    if(hint){
+      const key = [g.dL,g.dS,g.L,g.bow,state.log.bowPeak].join('|');
+      if(beamHintCache.key!==key){
+        beamHintCache = {key, text:`Largest square beam this log allows: ${fmt(beamMaxSquare('boxed',g.xs,g.L,g.dL,g.dS,g.bow),2)}" boxed heart · ${fmt(beamMaxSquare('fohc',g.xs,g.L,g.dL,g.dS,g.bow),2)}" free of heart center.`};
+      }
+      hint.textContent = beamHintCache.text;
+    }
     if(!sw.beams.length) return;
     const placement = sw.beams[0].placement;
     const env = beamEnvelopeFor(sw.beams, g.kerf);
@@ -1623,6 +2016,17 @@ function renderResults(){
       ct.innerHTML = cRows;
       cutlist.appendChild(ct);
     }
+    if(r.cutLine){
+      // + = cut line above (north of) the pith. The top-face widths are a field check: when the
+      // tilt is set right the two ends read about the same.
+      const cl = r.cutLine, sg = v=> (v>=0?'+':'')+fmt(v,2)+'"';
+      cutlist.appendChild(el(`<label style="margin-top:16px;display:block;">Cut line</label>`));
+      const lt = document.createElement('table');
+      lt.innerHTML = '<tr><th></th><th>Large end</th><th>Small end</th></tr>'
+        + `<tr><td>Cut vs pith</td><td>${sg(cl.offL)}</td><td>${sg(cl.offS)}</td></tr>`
+        + `<tr><td>Top face width</td><td>${fmt(cl.topL,2)}"</td><td>${fmt(cl.topS,2)}"</td></tr>`;
+      cutlist.appendChild(lt);
+    }
     if(r.noFitRect){
       warn.appendChild(el(`<div class="warn">No selected board or beam combination fits this log. The largest rectangle the log geometrically allows is ${fmt(r.noFitRect.W,2)}" x ${fmt(r.noFitRect.H,2)}" — shown as a guide on the diagram. Try selecting sizes at or under that.</div>`));
     }
@@ -1827,6 +2231,7 @@ function drawCrossSection(canvas, r){
   const W=canvas.width,H=canvas.height;
   ctx.clearRect(0,0,W,H);
   BOW_PEAK_FRAC = (r.bowPeak ?? 50)/100;
+  cutTilt = r.tilt || 0;
   const cx=W/2, cy=H/2;
   const env = r.envelope || {r:r.dS/2, y:0};
   const dia = env.r*2;
@@ -2097,6 +2502,7 @@ function drawMill3d(canvas, r){
   const W=canvas.width, H=canvas.height;
   ctx.clearRect(0,0,W,H);
   BOW_PEAK_FRAC = (r.bowPeak ?? 50)/100;
+  cutTilt = r.tilt || 0;
   const {dL,dS,L,bow} = r;
   const maxR = Math.max(dL,dS)/2 || 1;
   const css = v => getComputedStyle(document.documentElement).getPropertyValue(v);

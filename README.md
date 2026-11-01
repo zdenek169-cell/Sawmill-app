@@ -44,4 +44,4 @@ Note that the address ends in a slash and is a `github.io` page, not the `github
 
 ## A note on updates
 
-After an update is published, the app serves the copy it already has the first time you open it and picks up the new one on the next load. This is a side effect of how the offline support works — if something looks out of date, reload once.
+Each time the app is opened with a connection, it loads the current version, so a published update shows up the next time you open it. With no signal, or a very slow one, it opens the copy saved from the last visit instead. The one exception is a phone that was running the app before this change: it will show the old version once more, then update normally.
