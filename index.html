@@ -51,6 +51,13 @@ input[type=range]{width:100%;accent-color:var(--amber);}
 /* sits beside or under a number input — keep it clear of the spinner arrows */
 .unit{color:var(--text-dim);font-size:12px;margin-left:12px;display:inline-block;margin-top:6px;}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.lc .seg button{padding:7px 4px;font-size:11px;}
+.lc .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center;}
+.lc .chip{display:flex;align-items:stretch;border:0.5px solid var(--line);border-radius:var(--radius);overflow:hidden;background:var(--panel2);}
+.lc .chip select{background:transparent;color:var(--text);border:none;font-family:'IBM Plex Mono',monospace;font-size:12px;padding:6px 2px 6px 6px;}
+.lc .chip button,.lc .chips>button{background:transparent;color:var(--text-dim);border:none;font-size:14px;padding:0 8px;cursor:pointer;}
+.lc .chips>button{border:0.5px solid var(--line);border-radius:var(--radius);padding:5px 10px;}
+.lc .note{font-size:11px;line-height:1.4;margin-top:6px;color:var(--text-dim);}
 .seg{display:flex;border:0.5px solid var(--line);border-radius:var(--radius);overflow:hidden;}
 .seg button{flex:1;background:var(--panel2);color:var(--text-dim);border:none;padding:10px;font-family:'IBM Plex Mono',monospace;font-size:12px;letter-spacing:.04em;cursor:pointer;text-transform:uppercase;}
 .seg button.active{background:var(--amber);color:#1a1006;}
@@ -136,6 +143,9 @@ const state = {
     selected: {'2x4':true,'2x6':true,'1x6':false,'1x8':false,'2x8':false,'2x10':false,'1x4':false,'1x10':false,'4x4':false,'6x6':false,'8x8':false},
     percents: {'2x4':40,'2x6':60},
     beams: [],
+    // 'My columns' mode: the sawyer names the cant's columns, left to right (one board type each).
+    // Off = the planner chooses the column mix itself.
+    layout: { on:false, cols:[] },
     kerfOverride: null
   },
   hardwood: {
@@ -458,7 +468,14 @@ function planSoftwoodCant(env){
   const {xs,L,dL,dS,bow,kerf,dims,types,fbNames,fallbackCandidates} = env;
   if(!types.length) return null;
   const targets = mixTargets(types);
-  const configs = enumerateColumnConfigs(types, kerf, dS);
+  // 'My columns' mode (§4.9): one fixed layout, every column pure. Otherwise every mix that fits.
+  const pure = !!env.layoutCols;
+  let configs;
+  if(pure){
+    const idx = env.layoutCols.map(n=> types.findIndex(t=>t.name===n));
+    const Wl = idx.reduce((s,i)=> s + (i>=0 ? types[i].w : 0), 0) + kerf*Math.max(0, idx.length-1);
+    configs = (idx.length && idx.every(i=>i>=0) && Wl<=dS+1e-9) ? [idx] : [];
+  } else configs = enumerateColumnConfigs(types, kerf, dS);
   if(!configs.length) return null;
 
   // memoised column stack: its own type first, then any narrower-or-equal selected types in
@@ -468,9 +485,12 @@ function planSoftwoodCant(env){
     const key = ti+'|'+Math.floor(H*100);
     if(colMemo[key]) return colMemo[key];
     const t = types[ti];
-    const others = types.filter((o,i)=> i!==ti && o.w<=t.w+1e-9 && o.h<=H+1e-9);
+    // pure column: only boards of the column's own width, so the beam resaws straight with no
+    // re-ripping (other thicknesses of that width are still fine)
+    const fits = w => pure ? Math.abs(w-t.w)<1e-6 : w<=t.w+1e-9;
+    const others = types.filter((o,i)=> i!==ti && fits(o.w) && o.h<=H+1e-9);
     others.sort((a,b)=> b.pct-a.pct);
-    const fbs = fbNames.filter(n=> dims[n].w<=t.w+1e-9 && dims[n].h<=H+1e-9);
+    const fbs = fbNames.filter(n=> fits(dims[n].w) && dims[n].h<=H+1e-9);
     const packed = packZone(t.w, H, [t.name, ...others.map(o=>o.name)], fbs, dims, env.percents, kerf, false);
     const bf = Object.entries(packed.primaryCounts).concat(Object.entries(packed.bonusCounts))
       .reduce((s,[n,c])=> s + (c? boardFeet(dims[n].w,dims[n].h,L,c):0), 0);
@@ -519,7 +539,7 @@ function planSoftwoodCant(env){
   function fullEval(item, t){
     cutTilt = t;
     const {cfg, Wt, cant} = item;
-    const order = cfg.slice().sort((a,b)=> types[b].w-types[a].w || types[b].h-types[a].h);
+    const order = pure ? cfg.slice() : cfg.slice().sort((a,b)=> types[b].w-types[a].w || types[b].h-types[a].h);
     let xCursor = -Wt/2;
     const raw = order.map(i=>{
       const st = column(i, cant.H);
@@ -1052,6 +1072,7 @@ function runSoftwoodInner(){
   let envelope = null;
   let noFitRect = null;
   let cutLine = null;
+  let layoutMode = false;
   const anyBeamInfeasible = beamResults.some(b=>!b.fits);
 
   if(usedBeamEnvelope && !anyBeamInfeasible){
@@ -1088,7 +1109,10 @@ function runSoftwoodInner(){
     const slice = findBindingSlice(c,Hb,xs,L,dL,dS,bow);
     envelope = {r:slice.r, y:slice.y, x:slice.x};
   } else if(!beams.length && selectedNames.length){
-    const plan = planSoftwoodCant({xs,L,dL,dS,bow,kerf,dims,percents,types:primaryCandidates,fbNames:fallbackNames,fallbackCandidates});
+    const lay = state.softwood.layout;
+    const layoutCols = (lay && lay.on && lay.cols.length) ? lay.cols.slice() : null;
+    layoutMode = !!layoutCols;
+    const plan = planSoftwoodCant({xs,L,dL,dS,bow,kerf,dims,percents,types:primaryCandidates,fbNames:fallbackNames,fallbackCandidates,layoutCols});
     if(plan){
       // the plan was scored at its own tilt; everything below (binding slice, partial lengths,
       // the readout) must see the same sheared pith
@@ -1173,7 +1197,7 @@ function runSoftwoodInner(){
     beamResults, beamBF: Math.round(beamBF), mainCant, segments, wingResults, yieldPct: Math.min(yieldPct,100),
     areaUtilPct: Math.min(areaUtilPct,100),
     shortBoards, shortBF: Math.round(shortBF), shortValue: Math.round(shortValue),
-    kerf, dL, dS, L, bow, bowPeak, tilt: cutLine ? cutLine.tilt : 0, cutLine, beamEnvelope: usedBeamEnvelope, envelope, noFitRect,
+    kerf, dL, dS, L, bow, bowPeak, tilt: cutLine ? cutLine.tilt : 0, cutLine, beamEnvelope: usedBeamEnvelope, envelope, noFitRect, layoutMode,
     fits: !!(usedBeamEnvelope && !anyBeamInfeasible) || !!mainCant,
     totalValue: Math.round(totalValue)
   };
@@ -1866,13 +1890,64 @@ function renderHardwoodOptions(){
   return wrap;
 }
 
+// ---------- Cant layout chooser (Results screen, softwood cants only) ----------
+// Automatic: the planner picks the columns. My columns: the sawyer names them, left to right,
+// one selected size each, and every column stays pure (spec 4.9). Any change re-plans at once.
+function layoutControl(r){
+  const sw = state.softwood, d = state.settings.dims, lay = sw.layout;
+  const sel = SOFTWOOD_ORDER.filter(n=>sw.selected[n]);
+  const box = el(`<div class="lc"></div>`);
+  const redo = ()=>{ runResults(); renderAll(); };
+  const seg = el(`<div class="seg"><button data-m="auto" class="${lay.on?'':'active'}">Automatic</button><button data-m="mine" class="${lay.on?'active':''}">My columns</button></div>`);
+  seg.querySelectorAll('button').forEach(b=> b.onclick=()=>{
+    const on = b.dataset.m==='mine';
+    if(on===lay.on) return;
+    lay.on = on;
+    if(on && !lay.cols.length){
+      // start from what the planner just chose, so there is something real to adjust
+      const cur = (r.segments||[]).map(s=>s.names[0]).filter(n=>sel.includes(n));
+      lay.cols = cur.length ? cur : sel.slice().sort((a,b)=>d[b].w-d[a].w).slice(0,1);
+    }
+    redo();
+  });
+  box.appendChild(seg);
+  if(lay.on){
+    const chips = el(`<div class="chips"></div>`);
+    lay.cols.forEach((name,i)=>{
+      const opts = sel.concat(sel.includes(name)?[]:[name]).map(n=>`<option value="${n}" ${n===name?'selected':''}>${n}</option>`).join('');
+      const chip = el(`<div class="chip"><select aria-label="Column ${i+1}">${opts}</select><button aria-label="Remove column ${i+1}">×</button></div>`);
+      chip.querySelector('select').onchange=e=>{ lay.cols[i]=e.target.value; redo(); };
+      chip.querySelector('button').onclick=()=>{ lay.cols.splice(i,1); if(!lay.cols.length) lay.on=false; redo(); };
+      chips.appendChild(chip);
+    });
+    const add = el(`<button aria-label="Add column">+</button>`);
+    add.onclick=()=>{
+      const pick = lay.cols.length ? lay.cols[lay.cols.length-1] : sel.slice().sort((a,b)=>d[b].w-d[a].w)[0];
+      if(pick){ lay.cols.push(pick); redo(); }
+    };
+    chips.appendChild(add);
+    box.appendChild(chips);
+    const kerf = r.kerf||0, w = lay.cols.reduce((s,n)=>s+(d[n]?d[n].w:0),0) + kerf*Math.max(0,lay.cols.length-1);
+    const note = el(`<div class="note"></div>`);
+    if(lay.cols.some(n=>!sel.includes(n))){ note.style.color='var(--red)'; note.textContent='A column uses a size that is not selected on the Boards tab.'; }
+    else if(w>r.dS+1e-9){ note.style.color='var(--red)'; note.textContent = `Columns need ${fmt(w,2)}" with kerf; the small end is ${fmt(r.dS,2)}".`; }
+    else if(!r.fits){ note.style.color='var(--red)'; note.textContent = 'This layout does not fit the log at its tallest.'; }
+    else note.textContent = `Columns ${fmt(w,2)}" wide of ${fmt(r.dS,2)}" at the small end.`;
+    box.appendChild(note);
+  }
+  return box;
+}
+
 // ---------- Results screen ----------
 function renderResults(){
   if(!state.results) runResults();
   const r = state.results;
   const wrap = el(`<div>
-    <h2>Cutting plan</h2>
-    <p class="sub">${state.log.species==='softwood'?'Softwood — dimensional lumber':'Hardwood — '+fmt(state.hardwood.desiredWidth,2)+'" desired width'}</p>
+    <div style="display:flex;gap:14px;align-items:flex-start;justify-content:space-between;">
+      <div><h2>Cutting plan</h2>
+      <p class="sub" style="margin-bottom:12px;">${state.log.species==='softwood'?'Softwood<br>dimensional lumber':'Hardwood — '+fmt(state.hardwood.desiredWidth,2)+'" desired width'}</p></div>
+      <div id="layout-slot" style="flex:1;max-width:250px;"></div>
+    </div>
     <label>Board layout</label>
     <canvas id="xsec" width="800" height="620"></canvas>
     <div id="legend" style="display:flex;flex-wrap:wrap;gap:10px 16px;margin:10px 0 4px;"></div>
@@ -1904,6 +1979,9 @@ function renderResults(){
     <div id="warnings"></div>
     <div id="cutlist"></div>
   </div>`);
+  if(r.species==='softwood' && !(state.softwood.beams||[]).length && state.softwood.selected && SOFTWOOD_ORDER.some(n=>state.softwood.selected[n])){
+    wrap.querySelector('#layout-slot').appendChild(layoutControl(r));
+  }
 
 
   const warn = wrap.querySelector('#warnings');
@@ -2028,7 +2106,8 @@ function renderResults(){
       cutlist.appendChild(lt);
     }
     if(r.noFitRect){
-      warn.appendChild(el(`<div class="warn">No selected board or beam combination fits this log. The largest rectangle the log geometrically allows is ${fmt(r.noFitRect.W,2)}" x ${fmt(r.noFitRect.H,2)}" — shown as a guide on the diagram. Try selecting sizes at or under that.</div>`));
+      if(r.layoutMode) warn.appendChild(el(`<div class="warn">Your column layout doesn't fit this log. Its columns, with kerf, must fit inside the small-end diameter, every column's size must be selected, and the cant must be tall enough for one board of each. Change the columns on the Softwood tab, or switch back to Automatic. The largest rectangle the log geometrically allows is ${fmt(r.noFitRect.W,2)}" x ${fmt(r.noFitRect.H,2)}" — shown as a guide on the diagram.</div>`));
+      else warn.appendChild(el(`<div class="warn">No selected board or beam combination fits this log. The largest rectangle the log geometrically allows is ${fmt(r.noFitRect.W,2)}" x ${fmt(r.noFitRect.H,2)}" — shown as a guide on the diagram. Try selecting sizes at or under that.</div>`));
     }
   } else {
     if(!r.fits){
