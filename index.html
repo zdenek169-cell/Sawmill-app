@@ -413,7 +413,7 @@ function maxInscribedRect(xs,L,dL,dS,bow){
   const wStep = Math.max(0.25, maxW/200);   // bounded for absurd diameters, see above
   // This is a search inside a search, so its inner sweep gets a coarser step than the planner's
   // — it only has to name an approximate target rectangle, and it runs when nothing fits at all.
-  const cRange = Math.max(bow*1.5,1);
+  const cRange = Math.max(Math.abs(bow)*1.5,1);
   const cStep = Math.max(0.25, (2*cRange)/120);
   let best=null;
   for(let w=0.5; w<=maxW; w+=wStep){
@@ -507,7 +507,7 @@ function planSoftwoodCant(env){
   const xsCoarse = xs.filter((x,i)=> i%stride===0 || i===xs.length-1 || Math.abs(x-apex)<1e-9);
   function runTilt(t, shortlistN, xsUse, cfgList, cStep){
     cutTilt = t;
-    const cRange = Math.max(bow*1.5,1) + Math.abs(t);
+    const cRange = Math.max(Math.abs(bow)*1.5,1) + Math.abs(t);
     const cantMemo = {};
     function cantFor(Wt){
       const k = Wt.toFixed(3);
@@ -551,7 +551,7 @@ function planSoftwoodCant(env){
     });
     let actualH = Math.max(0, ...raw.map(seg=> seg.packed.placements.reduce((m,p)=>Math.max(m,p.y+p.height),0)));
     if(actualH<=0 || actualH>cant.H) actualH = cant.H;
-    const actualC = cant.c + cant.H/2 - actualH/2;
+    const actualC = cant.c + (bow<0 ? -1 : 1)*(cant.H/2 - actualH/2);   // trim away from the side the bow leans toward
     const segments = raw.map(seg=>({...seg, cyIn:actualC}));
     const prim0 = {};
     segments.forEach(seg=> Object.entries(seg.packed.primaryCounts).forEach(([n,c])=>prim0[n]=(prim0[n]||0)+c));
@@ -571,11 +571,7 @@ function planSoftwoodCant(env){
   }
 
   // ---- search
-  const dropMax = 1.5*bow + (dL-dS)/2;
-  const tilts = [0];
-  if(bow>=0.25){
-    for(let t=-dropMax; t<=0.5*bow+1e-9; t+=0.5){ const r=Math.round(t*4)/4; if(!tilts.includes(r)) tilts.push(r); }
-  }
+  const tilts = [0, ...tiltGrid(bow,dL,dS,0.5)];
   const coarseMemo = new Map();
   function coarse(t){
     if(!coarseMemo.has(t)) coarseMemo.set(t, runTilt(t, 8, xsCoarse, configs, 0.5));
@@ -600,7 +596,7 @@ function planSoftwoodCant(env){
     });
   }
   finalists.forEach(tryTilt);
-  if(best && bow>=0.25){ const b0=best.tilt; tryTilt(b0-0.25); tryTilt(b0+0.25); }
+  if(best && Math.abs(bow)>=0.25){ const b0=best.tilt; tryTilt(b0-0.25); tryTilt(b0+0.25); }
   cutTilt = 0;
   return best;
 }
@@ -635,15 +631,22 @@ function beamGeo(xs,L,dL,dS,bow){
   return {n,r,p,f};
 }
 
-// Same tilt range the cant planner searches; the straight cut (0) always comes first, so on a tie
-// it is the one kept.
+// Cut-line tilts worth trying (§3.9), not counting the straight cut, in steps of `step` rounded to
+// ¼". A log with bow -b is the log with bow +b rolled over, so its range is the mirror image of
+// the positive one. (The search used to run only for a positive bow, so a log measured with its
+// bow the other way round never got a tilted cut at all.)
+function tiltGrid(bow,dL,dS,step){
+  const b = Math.abs(bow), out = [];
+  if(b<0.25) return out;
+  const dropMax = 1.5*b + (dL-dS)/2;
+  for(let t=-dropMax; t<=0.5*b+1e-9; t+=step){ const q=Math.round(t*4)/4; if(q!==0 && !out.includes(q)) out.push(q); }
+  return bow<0 ? out.map(q=>-q) : out;
+}
+
+// The same tilt range the cant planner searches; the straight cut (0) always comes first, so on a
+// tie it is the one kept.
 function beamTilts(bow,dL,dS){
-  const out = [0];
-  if(bow>=0.25){
-    const dropMax = 1.5*bow + (dL-dS)/2;
-    for(let t=-dropMax; t<=0.5*bow+1e-9; t+=0.25){ const q=Math.round(t*4)/4; if(q!==0) out.push(q); }
-  }
-  return out;
+  return [0, ...tiltGrid(bow,dL,dS,0.25)];
 }
 
 // Widest beam of height H whose centre is at c, on a cut tilted by t (0 if it does not fit).
@@ -671,9 +674,11 @@ function beamBestC(g,t,H,placement){
     if(p-room>lo) lo=p-room;
     if(p+room<hi) hi=p+room;
   }
-  if(placement==='boxed'){
-    if(pmax-h2>lo) lo=pmax-h2;                         // pith must stay inside the beam
-    if(pmin+h2<hi) hi=pmin+h2;
+  if(placement==='boxed' || placement==='free'){
+    if(placement==='boxed'){
+      if(pmax-h2>lo) lo=pmax-h2;                       // pith must stay inside the beam
+      if(pmin+h2<hi) hi=pmin+h2;
+    }                                                  // 'free': only the log's outline limits it (§4.10)
     if(lo>hi+1e-9) return {w:0, c:0};
     let a=lo, b=Math.max(lo,hi);
     for(let k=0;k<22;k++){
@@ -686,6 +691,8 @@ function beamBestC(g,t,H,placement){
   // free of heart center: moving away from the pith only narrows the beam, so the two best
   // positions are the ones that just clear it, above or below
   const cLow = pmin-0.05-h2, cHigh = pmax+0.05+h2;
+  if(placement==='fohc-up')   return {w:beamWidthAt(g,cHigh,t,H), c:cHigh};
+  if(placement==='fohc-down') return {w:beamWidthAt(g,cLow,t,H), c:cLow};
   const wl = beamWidthAt(g,cLow,t,H), wh = beamWidthAt(g,cHigh,t,H);
   return wl>=wh ? {w:wl, c:cLow} : {w:wh, c:cHigh};
 }
@@ -711,6 +718,145 @@ function placeBeam(Wb,Hb,placement,xs,L,dL,dS,bow){
     ...feas.filter(o=>o.t!==0).sort((a,b)=>b.slack-a.slack).slice(0,3)
   ];
   return {fits:true, c:options[0].c, tilt:options[0].t, options};
+}
+
+// ---- Two beams free of the heart (§4.10) -----------------------------------------------------
+// With the heart between them, two beams no longer have to share one half of the log. Three ways
+// to place the pair, chosen on the Boards screen:
+//   side   beam 1 left, beam 2 right, a heart board between (a vertical split);
+//   stack  beam 1 above, beam 2 below, a heart board between (a horizontal split);
+//   same   both side by side on one side of the heart (the original single envelope).
+// The heart board carries the pith, so neither beam can. 'side' beams are clear of the pith
+// sideways at every station whatever the bow, so their vertical position is free and only the
+// log's outline limits them: they can be much taller than a beam that must sit above the pith.
+function pairOrient(beams){ const o = beams[0] && beams[0].orient; return (o==='stack'||o==='same') ? o : 'side'; }
+function pairHeart(beams){ const t = beams[0] && beams[0].heart; return Number.isFinite(t) ? Math.max(0.25,t) : 1.5; }
+function pairHeartValue(beams){ const v = beams[0] && beams[0].heartValue; return Number.isFinite(v) ? Math.max(0,v) : 0; }
+
+// A pair's placements, same shape as placeBeam's: every option carries the envelope the wings grow
+// around (xl..xr sideways, y0..y1 up and down), the beams' own positions, and the heart board.
+function placePairG(g,tilts,b1,b2,orient,tH,kerf,quick){
+  const feas = [];
+  const H = Math.max(b1.h,b2.h);
+  if(orient==='side'){
+    const gap = tH + 2*kerf, need = gap + 2*Math.max(b1.w,b2.w);
+    for(const t of tilts){
+      const r = beamBestC(g,t,H,'free');
+      if(r.w < need-1e-9) continue;
+      if(quick) return {fits:true, options:[]};          // only the yes/no was asked for
+      const c = r.c;
+      feas.push({t, c, slack:r.w-need, xl:-(gap/2+b1.w), xr:gap/2+b2.w, y0:c-H/2, y1:c+H/2, Wb:gap+b1.w+b2.w, Hb:H,
+        parts:[{x:-(gap/2+b1.w/2), c, w:b1.w, h:b1.h}, {x:gap/2+b2.w/2, c, w:b2.w, h:b2.h}],
+        heart:{x:0, c, w:tH, h:H}});
+    }
+  } else {
+    for(const t of tilts){
+      let pmin=Infinity, pmax=-Infinity;
+      for(let i=0;i<g.n;i++){ const p=g.p[i]-t*g.f[i]; if(p<pmin) pmin=p; if(p>pmax) pmax=p; }
+      // the heart board must cover the pith at every station, with 0.05" to spare
+      const T = Math.max(tH, pmax-pmin+0.1), pm = (pmax+pmin)/2;
+      const cA = pm + T/2 + kerf + b1.h/2, cB = pm - T/2 - kerf - b2.h/2;
+      const wA = beamWidthAt(g,cA,t,b1.h), wB = beamWidthAt(g,cB,t,b2.h);
+      if(wA < b1.w-1e-9 || wB < b2.w-1e-9) continue;
+      if(quick) return {fits:true, options:[]};
+      const y1 = cA+b1.h/2, y0 = cB-b2.h/2, We = Math.max(b1.w,b2.w);
+      feas.push({t, c:(y0+y1)/2, slack:Math.min(wA-b1.w, wB-b2.w), xl:-We/2, xr:We/2, y0, y1, Wb:We, Hb:y1-y0,
+        parts:[{x:0, c:cA, w:b1.w, h:b1.h}, {x:0, c:cB, w:b2.w, h:b2.h}],
+        heart:{x:0, c:pm, w:We, h:T}});
+    }
+  }
+  if(!feas.length) return {fits:false, options:[]};
+  const options = [
+    ...feas.filter(o=>o.t===0),
+    ...feas.filter(o=>o.t!==0).sort((a,b)=>b.slack-a.slack).slice(0,3)
+  ];
+  return {fits:true, options};
+}
+function placePair(b1,b2,orient,tH,kerf,xs,L,dL,dS,bow){
+  return placePairG(beamGeo(xs,L,dL,dS,bow), beamTilts(bow,dL,dS), b1,b2,orient,tH,kerf);
+}
+
+// The option a single beam, or a pair sharing one envelope, would have in the same shape.
+function plainOption(o, bs, kerf){
+  const t = o.t, c = o.c;
+  if(bs.length===1){
+    const b = bs[0];
+    return {t, c, Wb:b.w, Hb:b.h, xl:-b.w/2, xr:b.w/2, y0:c-b.h/2, y1:c+b.h/2, parts:[{x:0,c,w:b.w,h:b.h}], heart:null};
+  }
+  const H = Math.max(bs[0].h,bs[1].h), Wt = bs[0].w + bs[1].w + kerf;
+  return {t, c, Wb:Wt, Hb:H, xl:-Wt/2, xr:Wt/2, y0:c-H/2, y1:c+H/2, heart:null,
+    parts:[{x:-Wt/2+bs[0].w/2, c, w:bs[0].w, h:bs[0].h}, {x:-Wt/2+bs[0].w+kerf+bs[1].w/2, c, w:bs[1].w, h:bs[1].h}]};
+}
+
+// Biggest width, or height, beam i can take. The other beam is held to a sliver so it never limits
+// the answer (a left/right pair needs only the wider of the two, and a stacked pair's beams are
+// independent); for a height on a left/right pair both beams share the one height, so both move.
+function pairLimit(g,tilts,beams,i,field,orient,tH,kerf,hi){
+  const j = 1-i;
+  const trial = [0,1].map(k=>({w:beams[k].w, h:beams[k].h}));
+  trial[j].w = 0.25;
+  if(orient!=='side' || field==='h') trial[j].h = 0.25;   // a left/right pair shares its height, so the other's counts for a width
+  if(field==='h') trial[i].w = Math.min(beams[i].w, 1);
+  let lo=0, top=hi;
+  for(let k=0;k<15;k++){
+    const mid=(lo+top)/2;
+    trial[i][field]=mid;
+    if(field==='h' && orient==='side') trial[j].h = mid;
+    if(placePairG(g,tilts,trial[0],trial[1],orient,tH,kerf,true).fits) lo=mid; else top=mid;
+  }
+  return lo;
+}
+
+// Strength and stability numbers for a beam used on its deepest face. Section modulus S = b d² / 6
+// (bending strength) and I = b d³ / 12 (stiffness), the NDS formulas for a rectangle.
+function beamSection(w,h){
+  const b = Math.min(w,h), d = Math.max(w,h);
+  return {b, d, ratio:d/b, S:b*d*d/6, I:b*d*d*d/12, Sflat:d*b*b/6};
+}
+
+// The strongest equal pair each orientation allows in this log, for the Boards screen's guidance.
+// Both searches run over a table of heights, so this stays quick enough to repeat per log.
+function orientCompare(g,tilts,tH,kerf,maxDia){
+  // a half-inch grid of heights and half-inch tilts is plenty for a recommendation, and keeps this
+  // quick on a phone; the plan itself is always checked at the full resolution
+  const hs = []; for(let h=0.5; h<=maxDia; h+=0.5) hs.push(h);
+  const coarse = tilts.filter(t=>Math.abs(t*2-Math.round(t*2))<1e-9);
+  const sideW = hs.map(h=>beamBestPlacement(g,h,'free',coarse).w);
+  const stackW = hs.map(h=>{
+    let best = 0;
+    for(const t of coarse){
+      let pmin=Infinity, pmax=-Infinity;
+      for(let i=0;i<g.n;i++){ const p=g.p[i]-t*g.f[i]; if(p<pmin) pmin=p; if(p>pmax) pmax=p; }
+      const T = Math.max(tH, pmax-pmin+0.1), pm=(pmax+pmin)/2;
+      const w = Math.min(beamWidthAt(g,pm+T/2+kerf+h/2,t,h), beamWidthAt(g,pm-T/2-kerf-h/2,t,h));
+      if(w>best) best=w;
+    }
+    return best;
+  });
+  const gap = tH + 2*kerf;
+  function bestOf(widthAvail, perBeam){
+    let best = null;
+    for(let w=1; w<=maxDia; w+=0.5){
+      let h = 0;
+      for(let i=0;i<hs.length;i++) if(perBeam(widthAvail[i]) >= w-1e-9) h = hs[i];
+      if(h<=0) continue;
+      const s = beamSection(w,h);
+      if(!best || s.S>best.S) best = {w, h, ...s};
+    }
+    return best;
+  }
+  // how thick an above/below heart board has to be: it must cover the pith wherever it wanders to
+  let minSpan = Infinity;
+  for(const t of tilts){
+    let pmin=Infinity, pmax=-Infinity;
+    for(let i=0;i<g.n;i++){ const p=g.p[i]-t*g.f[i]; if(p<pmin) pmin=p; if(p>pmax) pmax=p; }
+    if(pmax-pmin<minSpan) minSpan = pmax-pmin;
+  }
+  return {
+    side:  bestOf(sideW,  a=>(a-gap)/2),   // two beams share the width beside the heart board
+    stack: bestOf(stackW, a=>a),           // each beam has the full width at its own height
+    stackHeart: Math.max(tH, minSpan+0.1)
+  };
 }
 
 // ---- Live beam-fit helpers (Boards screen). Same search as placeBeam, so what the inline
@@ -992,16 +1138,17 @@ function growHorizontalCourses(direction, startX, cantC, cantH, xs,L,dL,dS,bow, 
   return {placed, endCursor:cursor};
 }
 
-function growAllWings(Wb,Hb,c, primary, fallbackCands, kerf, xs,L,dL,dS,bow, shortOpts, ctx){
+function growAllWings(Wb,Hb,c, primary, fallbackCands, kerf, xs,L,dL,dS,bow, shortOpts, ctx, ext){
   const results = { top:[], bottom:[], left:[], right:[] };
   // extras are edged on their own: no mix tally, no further extras beneath them
   const fbCtx = ctx ? Object.assign({}, ctx, {fb:[]}) : null;
   const sides = [
     {key:'top',    start:c+Hb/2+kerf,    grow:(s,cands,o,cx,b)=>growVerticalCourses(1,s,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
     {key:'bottom', start:c-Hb/2-kerf,    grow:(s,cands,o,cx,b)=>growVerticalCourses(-1,s,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
-    {key:'right',  start:Wb/2+kerf,      grow:(s,cands,o,cx,b)=>growHorizontalCourses(1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
-    {key:'left',   start:-(Wb/2+kerf),   grow:(s,cands,o,cx,b)=>growHorizontalCourses(-1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o,cx,b)}
+    {key:'right',  start:(ext?ext.r:Wb/2)+kerf,      grow:(s,cands,o,cx,b)=>growHorizontalCourses(1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o,cx,b)},
+    {key:'left',   start:-((ext?ext.l:Wb/2)+kerf),   grow:(s,cands,o,cx,b)=>growHorizontalCourses(-1,s,c,Hb,xs,L,dL,dS,bow,cands,kerf,o,cx,b)}
   ];
+  if(bow<0){ const t0=sides[0]; sides[0]=sides[1]; sides[1]=t0; }   // mirror of a positive bow: bottom first
   sides.forEach(side=>{
     const g1 = side.grow(side.start, primary, null, ctx, false);
     g1.placed.forEach(p=>results[side.key].push({...p,bonus:!!p.bonus}));
@@ -1044,26 +1191,33 @@ function runSoftwoodInner(){
   let beamResults = [];
   let usedBeamEnvelope = null;
   let beamOptions = null;   // placements (position + tilt) the beam can take; the best whole plan wins
+  let heartBoard = null;    // the board between a heart-split pair, carrying the pith (§4.10)
   const beams = state.softwood.beams;
   // A cleared or negative beam field is not a beam. Without this a 0x0 beam "fits", becomes the
   // planning envelope and suppresses the whole cant; a negative one yields negative board feet.
   const beamSized = b => Number.isFinite(b.w) && Number.isFinite(b.h) && b.w>MIN_DIM && b.h>MIN_DIM;
-  // Two beams are cut from one envelope, so they share a vertical position: placement is a
-  // property of the pair, taken from the first, and beam 2's control mirrors it in the UI.
+  // Two beams share a placement (taken from the first). Free of heart centre, a pair can be split
+  // either side of a heart board; otherwise it is cut from one envelope at one height.
   const pairPlacement = beams.length ? beams[0].placement : 'boxed';
+  const split = beams.length===2 && pairPlacement==='fohc' && pairOrient(beams)!=='same';
+  const envOf = o => ({Wb:o.Wb, Hb:o.Hb, c:o.c, xl:o.xl, xr:o.xr});
   if(beams.some(b=>!beamSized(b))){
-    beams.forEach(b=>beamResults.push({...b, placement:pairPlacement, fits:false, unsized:true, c:0}));
+    beams.forEach(b=>beamResults.push({...b, placement:pairPlacement, fits:false, unsized:true, c:0, x:0}));
   } else if(beams.length===1){
     const b = beams[0];
     const r = placeBeam(b.w,b.h,b.placement,xs,L,dL,dS,bow);
-    beamResults.push({...b, fits:r.fits, c:r.c});
-    if(r.fits){ usedBeamEnvelope = {Wb:b.w,Hb:b.h,c:r.c}; beamOptions = r.options; }
+    beamResults.push({...b, fits:r.fits, c:r.c, x:0});
+    if(r.fits){ beamOptions = r.options.map(o=>plainOption(o,[b],kerf)); usedBeamEnvelope = envOf(beamOptions[0]); }
+  } else if(beams.length===2 && split){
+    const r = placePair(beams[0],beams[1],pairOrient(beams),pairHeart(beams),kerf,xs,L,dL,dS,bow);
+    beams.forEach(b=>beamResults.push({...b, placement:pairPlacement, fits:r.fits, c:0, x:0}));
+    if(r.fits){ beamOptions = r.options; usedBeamEnvelope = envOf(beamOptions[0]); }
   } else if(beams.length===2){
     const H = Math.max(beams[0].h, beams[1].h);
     const Wtot = beams[0].w + beams[1].w + kerf;
     const r = placeBeam(Wtot,H,pairPlacement,xs,L,dL,dS,bow);
-    beams.forEach(b=>beamResults.push({...b, placement:pairPlacement, fits:r.fits, c:r.c}));
-    if(r.fits){ usedBeamEnvelope = {Wb:Wtot,Hb:H,c:r.c}; beamOptions = r.options; }
+    beams.forEach(b=>beamResults.push({...b, placement:pairPlacement, fits:r.fits, c:r.c, x:0}));
+    if(r.fits){ beamOptions = r.options.map(o=>plainOption(o,beams,kerf)); usedBeamEnvelope = envOf(beamOptions[0]); }
   }
 
   let wingResults = { top:[], bottom:[], left:[], right:[] };
@@ -1076,17 +1230,17 @@ function runSoftwoodInner(){
   const anyBeamInfeasible = beamResults.some(b=>!b.fits);
 
   if(usedBeamEnvelope && !anyBeamInfeasible){
-    const {Wb,Hb} = usedBeamEnvelope;
-    const opts = (beamOptions && beamOptions.length) ? beamOptions : [{c:usedBeamEnvelope.c, t:0}];
+    const opts = beamOptions;
     // Same rule as the cant planner (§4.5): placements are compared on everything the plan
-    // recovers around the beam, side boards included. The straight cut is listed first and
+    // recovers around the beams, side boards included. The straight cut is listed first and
     // only loses to a tilted one that really scores higher.
     const targets = mixTargets(primaryCandidates);
     let pick = null;
+    const grow = (o, sOpts)=> growAllWings(o.Wb, o.Hb, o.c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, sOpts,
+      makeGrowCtx(primaryCandidates, fallbackCandidates, L, kerf, {}), {l:-o.xl, r:o.xr});
     for(const o of opts){
       cutTilt = o.t;
-      const wings = growAllWings(Wb,Hb,o.c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, null,
-        makeGrowCtx(primaryCandidates, fallbackCandidates, L, kerf, {}));
+      const wings = grow(o, null);
       const prim = {}; let bf = 0;
       ['top','bottom','left','right'].forEach(side=> wings[side].forEach(p=>{
         bf += boardFeet(dims[p.name].w, dims[p.name].h, L, 1);
@@ -1096,16 +1250,17 @@ function runSoftwoodInner(){
       if(!pick || score > pick.score+1e-9) pick = {o, wings, score};
     }
     cutTilt = pick.o.t;
-    const c = pick.o.c;
-    usedBeamEnvelope.c = c;
-    beamResults.forEach(b=>{ if(b.fits) b.c = c; });
+    const o = pick.o;
+    usedBeamEnvelope = envOf(o);
+    beamResults.forEach((b,i)=>{ if(b.fits){ b.c = o.parts[i].c; b.x = o.parts[i].x; } });
+    if(o.heart) heartBoard = {...o.heart, value:pairHeartValue(beams)};
     wingResults = pick.wings;
     if(shortOpts && shortOpts.minLen>0){
       // partial lengths were kept out of the comparison; add them to the chosen placement only
-      wingResults = growAllWings(Wb,Hb,c, primaryCandidates, fallbackCandidates, kerf, xs,L,dL,dS,bow, shortOpts,
-        makeGrowCtx(primaryCandidates, fallbackCandidates, L, kerf, {}));
+      wingResults = grow(o, shortOpts);
     }
-    cutLine = {tilt:pick.o.t, ...cutLineReadout(c, Hb, L,dL,dS,bow)};
+    const {Hb, c} = usedBeamEnvelope;
+    cutLine = {tilt:o.t, ...cutLineReadout(c, Hb, L,dL,dS,bow)};
     const slice = findBindingSlice(c,Hb,xs,L,dL,dS,bow);
     envelope = {r:slice.r, y:slice.y, x:slice.x};
   } else if(!beams.length && selectedNames.length){
@@ -1176,8 +1331,15 @@ function runSoftwoodInner(){
     totalArea += dims[n].w * dims[n].h * (totalCounts[n] + bonusCounts[n]);
     totalValue += pieceValue(dims[n].w, dims[n].h, L, totalCounts[n]+bonusCounts[n], dims[n].value);
   });
-  const beamBF = beamResults.filter(b=>b.fits).reduce((s,b)=>s+boardFeet(b.w,b.h,L,1),0);
+  let beamBF = beamResults.filter(b=>b.fits).reduce((s,b)=>s+boardFeet(b.w,b.h,L,1),0);
   beamResults.filter(b=>b.fits).forEach(b=>{ totalArea += b.w*b.h; totalValue += pieceValue(b.w,b.h,L,1,b.value ?? 1.20); });
+  // the heart board between a split pair is real lumber: it counts toward yield, at its own price
+  // (0 unless the user sets one)
+  if(heartBoard){
+    heartBoard.bf = boardFeet(heartBoard.w, heartBoard.h, L, 1);
+    beamBF += heartBoard.bf; totalArea += heartBoard.w*heartBoard.h;
+    totalValue += pieceValue(heartBoard.w, heartBoard.h, L, 1, heartBoard.value);
+  }
   // Short boards add real board feet, so they count toward yield and value. They are left out
   // of totalArea on purpose: that metric is measured against the small-end circle, and these
   // boards do not reach the small end.
@@ -1194,7 +1356,7 @@ function runSoftwoodInner(){
 
   return {
     species:'softwood', selectedNames, totalCounts, bonusCounts, totalBF: Math.round(totalBF), bonusBF: Math.round(bonusBF),
-    beamResults, beamBF: Math.round(beamBF), mainCant, segments, wingResults, yieldPct: Math.min(yieldPct,100),
+    beamResults, heartBoard, pairOrient: split ? pairOrient(beams) : null, beamBF: Math.round(beamBF), mainCant, segments, wingResults, yieldPct: Math.min(yieldPct,100),
     areaUtilPct: Math.min(areaUtilPct,100),
     shortBoards, shortBF: Math.round(shortBF), shortValue: Math.round(shortValue),
     kerf, dL, dS, L, bow, bowPeak, tilt: cutLine ? cutLine.tilt : 0, cutLine, beamEnvelope: usedBeamEnvelope, envelope, noFitRect, layoutMode,
@@ -1249,7 +1411,7 @@ function runHardwood(){
   if(!selectedNames.length || !(W>0)) return withNoFitRect(empty);
 
   const shortOpts = shortOptsFor(L);
-  const theoCant = findBestCantForWidth(W, xs, L, dL, dS, bow, Math.max(bow*1.5,1), 0.25);
+  const theoCant = findBestCantForWidth(W, xs, L, dL, dS, bow, Math.max(Math.abs(bow)*1.5,1), 0.25);
   if(!theoCant || theoCant.H<0.5) return withNoFitRect({...empty, fits:false});
 
   const orderNames = buildOrder(selectedNames, dims, percents);
@@ -1684,6 +1846,8 @@ function renderSpecies(){
 // the log-only part of the beam hint, remembered between keystrokes
 let beamHintCache = {key:null, text:''};
 
+const PAIR_LABEL = {side:'left and right of the heart', stack:'above and below the heart', same:'same side'};
+
 function renderSoftwoodOptions(){
   const sw = state.softwood;
   const wrap = el(`<div>
@@ -1704,12 +1868,14 @@ function renderSoftwoodOptions(){
         <button class="btn small" id="add-beam" ${sw.beams.length>=2?'disabled':''}>+ Add beam</button>
       </div>
       <div id="beam-list"></div>
+      <div id="pair-box"></div>
       <p class="footnote" id="beam-max-hint" style="margin-top:8px;"></p>
     <details class="help">
       <summary>Beam placement</summary>
       <div class="body">
         <p><b>Boxed heart</b> centres the beam on the pith and leaves the most usable wood around it.</p>
         <p style="margin-top:8px;"><b>Free of heart center</b> offsets the beam so the pith falls outside it. The beam is more stable in service; less is recovered from the rest of the log.</p>
+        <p style="margin-top:8px;"><b>Two beams free of heart center</b> can be split either side of a heart board: <b>left and right</b> (a vertical cut, upright beams, the tallest), <b>above and below</b> (a horizontal cut, flat beams, the widest), or both on <b>the same side</b> of the heart. The heart board between them carries the pith, so neither beam does.</p>
         <p style="margin-top:8px;">Beam sizes are checked against the current log as they are entered.</p>
       </div>
     </details></div>
@@ -1748,6 +1914,70 @@ function renderSoftwoodOptions(){
     return {dL,dS,L,bow, xs:planStations(L), kerf:Math.max(0,(sw.kerfOverride ?? state.settings.kerf)||0)};
   }
 
+  const isSplit = ()=> sw.beams.length===2 && sw.beams[0].placement==='fohc' && pairOrient(sw.beams)!=='same';
+  const pairBox = wrap.querySelector('#pair-box');
+  let guideCache = {key:null, cmp:null};
+  const ORIENT_TEXT = {
+    side: 'Beam 1 on the left, beam 2 on the right, a heart board between. A vertical cut: the beams stand upright and can be much taller than one that must sit above the pith.',
+    stack: 'Beam 1 above the heart, beam 2 below, a heart board between. A horizontal cut: the beams lie flat and can be wide.',
+    same: 'Both beams side by side on one side of the heart, cut from one envelope (the original layout). Tall beams are limited to the half of the log above or below the pith.'
+  };
+  function drawPairBox(){
+    pairBox.innerHTML = '';
+    if(sw.beams.length!==2 || sw.beams[0].placement!=='fohc') return;
+    const o = pairOrient(sw.beams), b0 = sw.beams[0];
+    const box = el(`<div class="beamcard" style="margin-top:10px;">
+      <div class="hd"><span class="name">Pair layout</span></div>
+      <div class="seg" data-orient>
+        <button data-o="side" class="${o==='side'?'active':''}">Left &amp; right</button>
+        <button data-o="stack" class="${o==='stack'?'active':''}">Above &amp; below</button>
+        <button data-o="same" class="${o==='same'?'active':''}">Same side</button>
+      </div>
+      <p class="footnote" style="margin:8px 0;">${ORIENT_TEXT[o]}</p>
+      <div data-heartrow class="grid2 row" style="${o==='same'?'display:none;':''}">
+        <div class="field"><label>Heart board</label><input type="number" step="0.125" min="0.25" value="${pairHeart(sw.beams)}"><span class="unit">in thick</span></div>
+        <div class="field"><label>Heart value</label><input type="number" step="0.05" min="0" value="${pairHeartValue(sw.beams)}"><span class="unit">$/bf</span></div>
+      </div>
+      <div data-guide class="footnote" style="margin-top:8px;"></div>
+    </div>`);
+    box.querySelectorAll('[data-o]').forEach(btn=>btn.onclick=()=>{ b0.orient = btn.dataset.o; renderAll(); });
+    const [tIn,vIn] = box.querySelectorAll('input');
+    tIn.oninput = e=>{ b0.heart = parseFloat(e.target.value)||0; updateBeamUI(); };
+    vIn.oninput = e=>{ b0.heartValue = parseFloat(e.target.value)||0; };
+    pairBox.appendChild(box);
+  }
+  function guideLine(w,h){
+    const s = beamSection(w,h), f = x=>fmt(x,2);
+    const brace = s.ratio<=2 ? 'steady on its own' : (s.ratio<5 ? 'hold the ends from rolling over and the top edge in line' : 'also brace between supports (bridging about every 8 ft)');
+    return `${f(w)}" × ${f(h)}" used on its ${f(s.d)}" depth: ${f(s.ratio)}:1, section modulus ${fmt(s.S,1)} in³ (${fmt(s.S/s.Sflat,1)}× its flat strength), stiffness index ${fmt(s.I,0)} in⁴ — ${brace}.`;
+  }
+  function updatePairBox(g){
+    const gd = pairBox.querySelector('[data-guide]'); if(!gd) return;
+    const tH = pairHeart(sw.beams), top = Math.max(g.dL,g.dS);
+    const key = [g.dL,g.dS,g.L,g.bow,state.log.bowPeak,tH,g.kerf].join('|');
+    const f = x=>fmt(x,2);
+    function paint(c){
+      const lines = [];
+      sw.beams.forEach((b,i)=>{ if(b.w>MIN_DIM && b.h>MIN_DIM) lines.push(`<b>Beam ${i+1}</b> ${guideLine(b.w,b.h)}`); });
+      if(c && c.side && c.stack){
+        const more = c.side.S>=c.stack.S ? 'side' : 'stack', pct = Math.round(100*(Math.max(c.side.S,c.stack.S)/Math.min(c.side.S,c.stack.S)-1));
+        lines.push(`<b>Strongest equal pair in this log</b> (about; each beam used on its deeper face)<br>Left &amp; right: ${f(c.side.w)}" × ${f(c.side.h)}", ${f(c.side.ratio)}:1, section modulus ${fmt(c.side.S,1)} in³<br>Above &amp; below: ${f(c.stack.w)}" × ${f(c.stack.h)}", ${f(c.stack.ratio)}:1, section modulus ${fmt(c.stack.S,1)} in³<br>${pct<5 ? 'About the same strength either way: a beam is as strong as its finished shape and how it is loaded, not how it sat in the log. The layouts differ in what else they leave you.' : (more==='side' ? 'Left &amp; right gives the stronger beams' : 'Above &amp; below gives the stronger beams')+` here, about ${pct}% more section modulus. The lower depth-to-width ratio is the steadier.`}<br>Heart board: ${f(tH)}" left &amp; right; ${f(c.stackHeart)}" above &amp; below, which has to cover the pith wherever it wanders along this log.`);
+      } else if(!c){
+        lines.push('Working out the strongest layouts for this log…');
+      }
+      lines.push('Free of heart center checks less than boxed heart, but a beam cut off-centre can twist or cup as it dries, so sticker it, weight it and dry it slowly. Depth-to-width bracing figures are the NDS §4.4.1 rules of thumb; have a designer confirm anything load-bearing.');
+      gd.innerHTML = lines.join('<br><br>');
+    }
+    if(guideCache.key===key){ paint(guideCache.cmp); return; }
+    paint(null);
+    // the comparison takes a moment on a big log, so it follows the beam figures rather than holding the keystroke up
+    setTimeout(()=>{
+      if(!gd.isConnected) return;
+      guideCache = {key, cmp:orientCompare(beamGeo(g.xs,g.L,g.dL,g.dS,g.bow), beamTilts(g.bow,g.dL,g.dS), tH, g.kerf, top)};
+      paint(guideCache.cmp);
+    }, 0);
+  }
+
   const beamCards = [];
   function updateBeamUI(){
     const g = beamGeomCtx();
@@ -1759,8 +1989,26 @@ function renderSoftwoodOptions(){
       }
       hint.textContent = beamHintCache.text;
     }
+    updatePairBox(g);
     if(!sw.beams.length) return;
     const placement = sw.beams[0].placement;
+    if(isSplit()){
+      const geo = beamGeo(g.xs,g.L,g.dL,g.dS,g.bow), tilts = beamTilts(g.bow,g.dL,g.dS), o = pairOrient(sw.beams), tH = pairHeart(sw.beams), top = Math.max(g.dL,g.dS);
+      const sized = sw.beams.every(b=>b.w>MIN_DIM && b.h>MIN_DIM);
+      const fitsPair = sized && placePairG(geo,tilts,sw.beams[0],sw.beams[1],o,tH,g.kerf).fits;
+      beamCards.forEach(({card,b,i})=>{
+        const stat = card.querySelector('[data-stat]'); if(!stat) return;
+        const maxW = sized ? pairLimit(geo,tilts,sw.beams,i,'w',o,tH,g.kerf,top) : 0;
+        const r8 = v=>fmt(Math.floor(v*8)/8,2);
+        if(fitsPair){ stat.style.color='var(--green)'; stat.textContent = `✓ fits this log — max width at this height ${r8(maxW)}"`; }
+        else if(maxW>=0.5){ stat.style.color='var(--red)'; stat.textContent = `✗ doesn't fit — max width at this height ${r8(maxW)}" (or tap fit to log)`; }
+        else {
+          const maxH = pairLimit(geo,tilts,sw.beams,i,'h',o,tH,g.kerf,top);
+          stat.style.color='var(--red)'; stat.textContent = `✗ too tall — max height here ≈ ${fmt(Math.floor(maxH*4)/4,2)}" (or tap fit to log, or try the other layout)`;
+        }
+      });
+      return;
+    }
     const env = beamEnvelopeFor(sw.beams, g.kerf);
     const availTotal = beamMaxWidthAt(env.H, placement, g.xs,g.L,g.dL,g.dS,g.bow);
     const fits = availTotal >= env.W - 1e-9;
@@ -1800,7 +2048,7 @@ function renderSoftwoodOptions(){
       ${i===0 ? `<div class="seg">
         <button class="${b.placement==='boxed'?'active':''}" data-p="boxed">Boxed heart</button>
         <button class="${b.placement==='fohc'?'active':''}" data-p="fohc">Free of heart center</button>
-      </div>` : `<p class="footnote" style="margin:0;">Placement follows beam 1 — a pair is cut from one envelope, so both sit at the same height.</p>`}
+      </div>` : `<p class="footnote" style="margin:0;">Placement and layout follow beam 1.</p>`}
       <div class="warn" data-stat style="margin-top:8px;"></div>
     </div>`);
     card.querySelector('.btn.danger').onclick=()=>{ sw.beams.splice(i,1); renderAll(); };
@@ -1814,6 +2062,22 @@ function renderSoftwoodOptions(){
     });
     card.querySelector('[data-fit]').onclick=()=>{
       const g = beamGeomCtx();
+      if(isSplit()){
+        const geo = beamGeo(g.xs,g.L,g.dL,g.dS,g.bow), tilts = beamTilts(g.bow,g.dL,g.dS), o = pairOrient(sw.beams), tH = pairHeart(sw.beams), top = Math.max(g.dL,g.dS);
+        const inputsOf = j=> beamCards.find(x=>x.i===j).card.querySelectorAll('input');
+        let maxW = pairLimit(geo,tilts,sw.beams,i,'w',o,tH,g.kerf,top);
+        if(maxW < 0.5){
+          // no useful width at this height: bring the height down first (a left/right pair shares one)
+          const lim = Math.max(0.25, Math.floor(pairLimit(geo,tilts,sw.beams,i,'h',o,tH,g.kerf,top)*4)/4);
+          sw.beams.forEach((bb,j)=>{ if((o==='side' || j===i) && bb.h>lim){ bb.h = lim; inputsOf(j)[1].value = lim; } });
+          maxW = pairLimit(geo,tilts,sw.beams,i,'w',o,tH,g.kerf,top);
+        }
+        if(maxW >= 0.25){
+          const m = Math.floor(maxW*4)/4;
+          sw.beams.forEach((bb,j)=>{ if(j===i || (o==='side' && bb.w>m)){ bb.w = (j===i) ? m : Math.min(bb.w,m); inputsOf(j)[0].value = bb.w; } });
+        }
+        updateBeamUI(); return;
+      }
       const placement = sw.beams[0].placement;
       const others = sw.beams.filter((x,j)=>j!==i);
       const othersW = others.reduce((s,o)=>s+o.w,0) + (others.length? g.kerf:0);
@@ -1834,6 +2098,7 @@ function renderSoftwoodOptions(){
     beamList.appendChild(card);
   });
 
+  drawPairBox();
   wrap.querySelector('#add-beam').onclick=()=>{
     if(sw.beams.length<2){ sw.beams.push({w:8,h:4,placement:'boxed',value:1.20}); renderAll(); }
   };
@@ -1990,7 +2255,7 @@ function renderResults(){
       if(b.fits) return;
       const msg = b.unsized
         ? `Beam ${i+1} needs a width and a height greater than zero.`
-        : `Beam ${i+1} (${fmt(b.w,3)}"x${fmt(b.h,3)}", ${b.placement==='boxed'?'boxed heart':'free of heart center'}) does not fit this log — reduce beam size or increase log diameter.`;
+        : `Beam ${i+1} (${fmt(b.w,3)}"x${fmt(b.h,3)}", ${b.placement==='boxed'?'boxed heart':'free of heart center'}${PAIR_LABEL[r.pairOrient] ? ', '+PAIR_LABEL[r.pairOrient] : ''}) does not fit this log — reduce beam size${PAIR_LABEL[r.pairOrient] ? ', try the other layout,' : ''} or increase log diameter.`;
       warn.appendChild(el(`<div class="warn">${msg}</div>`));
     });
   }
@@ -1998,6 +2263,7 @@ function renderResults(){
   const legend = wrap.querySelector('#legend');
   if(r.species==='softwood'){
     if(r.beamResults.some(b=>b.fits)) legend.appendChild(el(`<div style="display:flex;align-items:center;gap:6px;font-family:'IBM Plex Mono',monospace;font-size:14px;"><span style="width:14px;height:14px;background:${beamColor};display:inline-block;border-radius:2px;"></span>Beam</div>`));
+    if(r.heartBoard) legend.appendChild(el(`<div style="display:flex;align-items:center;gap:6px;font-family:'IBM Plex Mono',monospace;font-size:14px;"><span style="width:14px;height:14px;background:${heartColor};display:inline-block;border-radius:2px;"></span>Heart board</div>`));
     SOFTWOOD_ORDER.forEach(n=>{
       if(r.totalCounts[n]>0) legend.appendChild(el(`<div style="display:flex;align-items:center;gap:6px;font-family:'IBM Plex Mono',monospace;font-size:14px;"><span style="width:14px;height:14px;background:${paletteColor(n,SOFTWOOD_ORDER)};display:inline-block;border-radius:2px;"></span>${n}</div>`));
     });
@@ -2025,6 +2291,10 @@ function renderResults(){
       const v = pieceValue(b.w,b.h,r.L,1,b.value ?? 1.20); mainValueSum += v;
       rowsHtml += `<tr><td>Beam ${fmt(b.w,3)}"x${fmt(b.h,3)}"</td><td>${fmt(r.L/12,1)} ft</td><td>1</td><td>$${fmt(v,0)}</td></tr>`;
     });
+    if(r.heartBoard){
+      const hb = r.heartBoard, v = pieceValue(hb.w,hb.h,r.L,1,hb.value); mainValueSum += v;
+      rowsHtml += `<tr><td>Heart board ${fmt(hb.w,3)}"x${fmt(hb.h,3)}"</td><td>${fmt(r.L/12,1)} ft</td><td>1</td><td>$${fmt(v,0)}</td></tr>`;
+    }
     Object.entries(r.totalCounts).forEach(([name,count])=>{
       if(count>0){
         const v = pieceValue(dims[name].w,dims[name].h,r.L,count,dims[name].value); mainValueSum += v;
@@ -2267,7 +2537,8 @@ const PALETTE_LIGHT = ['#8a4f16','#2f6b3d','#2f5f7a','#a3341c','#7a5c10','#5b3f8
 let PALETTE = PALETTE_DARK;
 const BEAM_COLOR = {dark:'#d99150', light:'#8a4f16'};
 const PASS_COLOR = {dark:'#6bb1b8', light:'#1f6b73'};
-let beamColor = BEAM_COLOR.dark, passColor = PASS_COLOR.dark;
+const HEART_COLOR = {dark:'#b3a58f', light:'#7a6a55'};
+let beamColor = BEAM_COLOR.dark, passColor = PASS_COLOR.dark, heartColor = HEART_COLOR.dark;
 function paletteColor(name, order){ const idx = order.indexOf(name); return PALETTE[(idx>=0?idx:0) % PALETTE.length]; }
 
 // The three reference sections, color- and dash-matched between the board-layout view and the
@@ -2299,6 +2570,7 @@ function applyTheme(t){
   PALETTE = t==='light' ? PALETTE_LIGHT : PALETTE_DARK;
   beamColor = t==='light' ? BEAM_COLOR.light : BEAM_COLOR.dark;
   passColor = t==='light' ? PASS_COLOR.light : PASS_COLOR.dark;
+  heartColor = t==='light' ? HEART_COLOR.light : HEART_COLOR.dark;
   const meta = document.querySelector('meta[name=theme-color]');
   if(meta) meta.content = ink.meta;
   const btn = document.getElementById('theme-toggle');
@@ -2430,21 +2702,12 @@ function drawCrossSection(canvas, r){
   }
 
   if(r.species==='softwood'){
-    const fittingBeams = r.beamResults.filter(b=>b.fits);
-    if(fittingBeams.length===2){
-      const kerf = r.kerf;
-      const totalW = fittingBeams[0].w + fittingBeams[1].w + kerf;
-      let runningX = -totalW/2;
-      fittingBeams.forEach(b=>{
-        const cxPos = runningX + b.w/2;
-        rect(b.w,b.h,cxPos,b.c,beamColor,`${fmt(b.w,2)}x${fmt(b.h,2)}`,'#1a1006');
-        runningX += b.w + kerf;
-      });
-    } else {
-      fittingBeams.forEach(b=>{
-        rect(b.w,b.h,0,b.c,beamColor,`${fmt(b.w,2)}x${fmt(b.h,2)}`,'#1a1006');
-      });
-    }
+    // beams sit where the planner put them (b.x sideways, b.c up and down); a heart-split pair
+    // has its heart board drawn between the two
+    r.beamResults.filter(b=>b.fits).forEach(b=>{
+      rect(b.w,b.h,b.x||0,b.c,beamColor,`${fmt(b.w,2)}x${fmt(b.h,2)}`);
+    });
+    if(r.heartBoard) rect(r.heartBoard.w,r.heartBoard.h,r.heartBoard.x,r.heartBoard.c,heartColor,'heart');
     ['top','bottom','left','right'].forEach(side=>{
       // shorter boards are drawn separately below — they don't exist at this section
       (r.wingResults[side]||[]).forEach(p=>{ if(!p.short) rectAbs(p, paletteColor(p.name, SOFTWOOD_ORDER)); });
@@ -2712,11 +2975,11 @@ function drawMill3d(canvas, r){
 
   // the planned cant as a straight prism — straight sawing, so the log bows around it
   let cant=null;
-  if(r.species==='softwood') cant = r.mainCant || (r.beamEnvelope ? {W:r.beamEnvelope.Wb, H:r.beamEnvelope.Hb, c:r.beamEnvelope.c} : null);
+  if(r.species==='softwood') cant = r.mainCant || (r.beamEnvelope ? {W:r.beamEnvelope.Wb, H:r.beamEnvelope.Hb, c:r.beamEnvelope.c, x0:r.beamEnvelope.xl, x1:r.beamEnvelope.xr} : null);
   else if(r.fits) cant = {W:r.W, H:r.cantH, c:r.cantC};
   if(!cant && r.noFitRect) cant = {W:r.noFitRect.W, H:r.noFitRect.H, c:r.noFitRect.c};
   if(cant && cant.W>0 && cant.H>0){
-    const y0=-cant.W/2, y1=cant.W/2, z0=cant.c-cant.H/2, z1=cant.c+cant.H/2;
+    const y0=cant.x0 ?? -cant.W/2, y1=cant.x1 ?? cant.W/2, z0=cant.c-cant.H/2, z1=cant.c+cant.H/2;
     ctx.strokeStyle = css('--chalk'); ctx.lineWidth=1.5; ctx.setLineDash([6,5]);
     boxEdges(0,L,y0,y1,z0,z1);
     ctx.setLineDash([]);
